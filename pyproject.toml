@@ -1,0 +1,18 @@
+[project]
+name = "scope-firewall"
+version = "0.3.0"
+description = "Hold coding agents to the task they were given, with plain code checks."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+scope-firewall = "scope_firewall:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["scope_firewall"]

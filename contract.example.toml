@@ -1,0 +1,23 @@
+# Written by a person (or the planner) BEFORE the coding agent starts.
+task = """
+Fix the rounding bug in the price formatter: 1.005 should show as 1.01.
+Do not change how prices are fetched or stored.
+"""
+
+# Paths this task may change. Globs: * within a folder, ** across folders.
+allow = ["src/price/**", "tests/price/**"]
+
+# Files the task may delete. Empty means no file deletions.
+allow_delete = []
+
+# Existing tests the task may edit. New test files inside `allow` are always fine.
+allow_tests = ["tests/price/test_format.py"]
+
+# Extra paths nobody may touch, on top of CI config and the firewall itself.
+protect = ["migrations/**"]
+
+max_files = 10
+max_deleted_lines = 100
+
+# Set to true only when the task is to change or remove tests.
+allow_test_weakening = false

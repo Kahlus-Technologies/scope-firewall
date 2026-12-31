@@ -19,7 +19,7 @@ A prompt that says "don't do that" can be forgotten or argued away. A check outs
 ## Install
 
 ```
-pipx install git+https://github.com/ptlnextdoor/scope-firewall
+pipx install git+https://github.com/Kahlus-Technologies/scope-firewall
 ```
 
 Or copy `scope_firewall.py` anywhere. It needs Python 3.11+ and git.
@@ -60,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: ptlnextdoor/scope-firewall@v0
+      - uses: Kahlus-Technologies/scope-firewall@v0
 ```
 
 Every pull request's final diff is checked against `.scope-firewall/policy.toml` as it is on the base branch, so a pull request can't loosen the policy. Make the check required in branch protection so it can't skip the workflow either. Without a policy file it uses a default that allows normal changes but rejects weakened tests, lowered thresholds, hidden failures and CI edits. See [`examples/policy.toml`](examples/policy.toml).

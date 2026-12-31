@@ -1,6 +1,6 @@
 [project]
 name = "scope-firewall"
-version = "0.5.0"
+version = "0.6.0"
 description = "Hold coding agents to the task they were given, with plain code checks."
 readme = "README.md"
 license = "MIT"

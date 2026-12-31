@@ -17,9 +17,13 @@ Needs Python 3.11+ and git. No other dependencies.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
+import math
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -31,9 +35,11 @@ import tempfile
 import time
 import tomllib
 from dataclasses import dataclass, field, fields
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 DEFAULT_TEST_GLOBS = [
     "**/test_*.py", "**/*_test.py", "**/*_test.go", "**/*.test.*", "**/*.spec.*",
@@ -1058,6 +1064,343 @@ def _run_stdin(cmd: str, data: str, cwd: Path, timeout: int) -> tuple[int, str, 
         return 124, "", round(time.time() - start, 1)
 
 
+# ---------------------------------------------------------------- post gate
+# Checks a review request (a chat post asking someone to review a change) against a
+# job's rules, then runs the job's sender and records the post. The rules, the sender
+# and the record file are fixed in one TOML file per job, kept outside the repo, so
+# nothing here knows any company and the caller can't swap the sender.
+
+DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+@dataclass
+class Reviewer:
+    timezone: str = "UTC"
+    hours: str = "00:00-24:00"     # local working hours; "22:00-06:00" is a night shift that starts on the listed day
+    days: str = "mon-sun"          # "mon-fri" or "mon,wed,fri"
+
+
+@dataclass
+class PostPolicy:
+    link_pattern: str                              # regex for a link to the change under review
+    sender: list[str] = field(default_factory=list)  # command that posts; gets the text on stdin; absolute path first
+    min_links: int = 1
+    max_links: int = 1                             # 1 = one change per post
+    required_sections: list[str] = field(default_factory=list)  # e.g. ["What went wrong:", "Now:", "What to check:"]
+    distinct_sections: bool = True                 # sections may not repeat each other word for word
+    ticket_pattern: str = ""                       # regex a line must match: a ticket ID or "Ticket: none - <reason>"
+    forbid: list[str] = field(default_factory=list)  # regexes that must not appear (case and line breaks ignored)
+    max_chars: int = 4000
+    cooldown_minutes: int = 0                      # minimum gap between any two posts
+    daily_cap_per_reviewer: int = 0                # per reviewer, per reviewer-local day
+    no_repeat_days: int = 7                        # the same change link is not requested twice in this window
+    allow_other_urls: bool = True                  # false: any URL that isn't a change link is refused
+    link_checks: list[str] = field(default_factory=list)  # run per link, no shell; a {link} argument is replaced
+    ledger: str = "~/.local/state/scope-firewall/posts.jsonl"
+    reviewers: dict[str, Reviewer] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: Path) -> "PostPolicy":
+        data = tomllib.loads(path.read_text()).get("post")
+        if not isinstance(data, dict):
+            raise SetupError(f"{path}: needs a [post] table")
+        data = dict(data)
+        raw_reviewers = data.pop("reviewers", {})
+        types = {f.name: f.type for f in fields(cls) if f.name != "reviewers"}
+        extra = set(data) - set(types)
+        if extra:
+            raise SetupError(f"unknown [post] keys: {', '.join(sorted(extra))}")
+        for key, value in data.items():
+            want = types[key]
+            ok = {"str": isinstance(value, str),
+                  "list[str]": isinstance(value, list) and all(isinstance(v, str) and v for v in value),
+                  "int": isinstance(value, int) and not isinstance(value, bool) and value >= 0,
+                  "bool": isinstance(value, bool)}[want]
+            if not ok:
+                raise SetupError(f"[post] key `{key}` must be {want.replace('list[str]', 'a list of strings')}")
+        if not data.get("link_pattern"):
+            raise SetupError("[post] needs `link_pattern`: a regex for the link to the change under review")
+        patterns = [("link_pattern", data["link_pattern"]), ("ticket_pattern", data.get("ticket_pattern", ""))]
+        patterns += [(f"forbid[{i}]", x) for i, x in enumerate(data.get("forbid", []))]
+        for key, pattern in patterns:
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise SetupError(f"[post] {key} is not a valid regex: {e}")
+        for cmd in data.get("link_checks", []):
+            try:
+                argv = shlex.split(cmd)
+            except ValueError as e:
+                raise SetupError(f"[post] link_checks command {cmd!r} can't be parsed: {e}")
+            if not argv or not os.path.isabs(argv[0]):
+                raise SetupError(f"[post] link_checks commands must start with an absolute path: {cmd!r}")
+            if any("{link}" in tok and tok != "{link}" for tok in argv):
+                raise SetupError(f"[post] in link_checks, {{link}} must be a whole argument, not part of one: {cmd!r}")
+        if data.get("sender") and not os.path.isabs(data["sender"][0]):
+            raise SetupError("[post] sender must start with an absolute path")
+        if not isinstance(raw_reviewers, dict):
+            raise SetupError("[post.reviewers] must be a table of reviewer tables")
+        reviewers = {}
+        for name, r in raw_reviewers.items():
+            if not isinstance(r, dict) or set(r) - {"timezone", "hours", "days"} or \
+                    not all(isinstance(v, str) for v in r.values()):
+                raise SetupError(f"[post.reviewers.{name}] takes string keys timezone, hours and days only")
+            rev = Reviewer(**r)
+            _zone(rev.timezone, name)
+            _hours(rev.hours, name)
+            _days(rev.days, name)
+            reviewers[name] = rev
+        p = cls(**data, reviewers=reviewers)
+        if not os.path.isabs(_expand(p.ledger)):
+            raise SetupError("[post] ledger must be an absolute path (or start with ~)")
+        return p
+
+
+def _expand(path: str) -> str:
+    """~ means the account's real home, not $HOME, so changing $HOME can't point at an empty history."""
+    if path == "~" or path.startswith("~/"):
+        return pwd.getpwuid(os.getuid()).pw_dir + path[1:]
+    return path
+
+
+def _zone(tz: str, who: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise SetupError(f"reviewer {who}: unknown timezone {tz!r}")
+
+
+def _hours(spec: str, who: str) -> tuple[int, int]:
+    m = re.fullmatch(r"(\d\d):(\d\d)-(\d\d):(\d\d)", spec.strip())
+    if not m:
+        raise SetupError(f"reviewer {who}: hours must look like 09:00-18:00, not {spec!r}")
+    h1, m1, h2, m2 = map(int, m.groups())
+    start, end = h1 * 60 + m1, h2 * 60 + m2
+    if not (0 <= start < 1440 and 0 < end <= 1440 and m1 < 60 and m2 < 60) or start == end:
+        raise SetupError(f"reviewer {who}: bad hours {spec!r}")
+    return start, end
+
+
+def _days(spec: str, who: str) -> set[int]:
+    out: set[int] = set()
+    for part in spec.lower().replace(" ", "").split(","):
+        a, _, b = part.partition("-")
+        if a not in DAY_NAMES or (b and b not in DAY_NAMES):
+            raise SetupError(f"reviewer {who}: days must look like mon-fri or mon,wed,fri, not {spec!r}")
+        j = DAY_NAMES.index(b or a)
+        k = DAY_NAMES.index(a)
+        while True:
+            out.add(k)
+            if k == j:
+                break
+            k = (k + 1) % 7
+    return out
+
+
+def _sections(text: str, labels: list[str], skip: str = "") -> dict[str, str | None]:
+    """Content after each label, up to the next label; None when missing or without real words.
+    Accepts markdown forms like "**Now**:", "- Now:" and "## Now:". Lines matching `skip`
+    (the ticket line) don't count as section content."""
+    starts = []
+    for label in labels:
+        core = re.escape(label.strip().rstrip(":").strip())
+        m = re.search(r"(?mi)^[ \t>#*_-]*" + core + r"[*_]*[ \t]*:[*_]*", text)  # flat prefix: no backtracking blowup
+        if m:
+            starts.append((m.start(), m.end(), label))
+    starts.sort()
+    out: dict[str, str | None] = {label: None for label in labels}
+    for n, (_, end, label) in enumerate(starts):
+        stop = starts[n + 1][0] if n + 1 < len(starts) else len(text)
+        content = text[end:stop]
+        if skip:
+            content = "\n".join(l for l in content.split("\n") if not re.search(skip, l, re.I))
+        content = content.strip(" *_\n\t")
+        out[label] = content if re.search(r"[^\W\d_]{3,}", content) else None
+    return out
+
+
+def _shift_date(local: datetime, start: int, end: int):
+    """The day a shift belongs to: after midnight in a night shift, it's the day before."""
+    if start > end and local.hour * 60 + local.minute < end:
+        return (local - timedelta(days=1)).date()
+    return local.date()
+
+
+def read_ledger(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = []
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if not (isinstance(row.get("at"), (int, float)) and not isinstance(row["at"], bool)
+                    and math.isfinite(row["at"]) and 0 < row["at"] < 1e11 and isinstance(row.get("reviewer"), str)
+                    and isinstance(row.get("links"), list) and all(isinstance(x, str) for x in row["links"])):
+                raise ValueError
+        except (ValueError, AttributeError):
+            raise SetupError(f"{path}: line {n} is not a valid post record; fix or remove it (refusing to guess)")
+        rows.append(row)
+    return rows
+
+
+def _write_ledger(path: Path, rows: list[dict]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    os.replace(tmp, path)  # all or nothing: a crash never leaves half a line
+
+
+def check_post(p: PostPolicy, reviewer: str, text: str, now: datetime, rows: list[dict],
+               run_link_checks: bool = True) -> tuple[list[str], list[str]]:
+    """Returns (findings, links). No findings means the post may be sent now. Every recorded
+    attempt counts, sent or not, because a failed sender may still have posted."""
+    if p.max_chars and len(text) > p.max_chars:
+        return [f"post is {len(text)} characters, limit {p.max_chars}"], []
+    found: list[str] = []
+    matches = list(re.finditer(p.link_pattern, text))
+    by_key: dict[str, str] = {}
+    for m in matches:  # same change in another case is one change; keep the link as written
+        by_key.setdefault(m.group(0).lower(), m.group(0))
+    links = list(by_key.values())
+    if not p.allow_other_urls:
+        starts = {m.start() for m in matches}
+        other = [m.group(0) for m in re.finditer(r"(?i)\bhttps?://\S+", text) if m.start() not in starts]
+        if other:
+            found.append(f"links other than the change link aren't allowed: {', '.join(other[:5])}")
+    if len(links) < p.min_links:
+        found.append(f"needs at least {p.min_links} change link(s) matching link_pattern, found {len(links)}")
+    if p.max_links and len(links) > p.max_links:
+        found.append(f"one post may ask for at most {p.max_links} change(s), found {len(links)}: {', '.join(links)}")
+    secs = _sections(text, p.required_sections, p.ticket_pattern)
+    missing = [k for k, v in secs.items() if not v]
+    if missing:
+        found.append("missing or empty section(s): " + ", ".join(missing))
+    if p.distinct_sections and not missing and len(secs) > 1:
+        norm = [re.sub(r"\W+", " ", v.lower()).strip() for v in secs.values()]
+        if len(set(norm)) < len(norm):
+            found.append("sections repeat each other; each one has to say something different")
+    if p.ticket_pattern and not re.search(p.ticket_pattern, text, re.M | re.I):
+        found.append("no line matches ticket_pattern (a ticket ID or a plain reason there is none)")
+    flat = re.sub(r"\s+", " ", text)
+    for pat in p.forbid:
+        m = re.search(pat, text, re.I | re.M) or re.search(pat, flat, re.I)
+        if m:
+            found.append(f"contains forbidden text: {m.group(0)!r}")
+    rev = p.reviewers.get(reviewer)
+    if p.reviewers and rev is None:
+        found.append(f"unknown reviewer {reviewer!r}; known: {', '.join(sorted(p.reviewers))}")
+    rev = rev or Reviewer()
+    tz = _zone(rev.timezone, reviewer)
+    local = now.astimezone(tz)
+    start, end = _hours(rev.hours, reviewer)
+    minute = local.hour * 60 + local.minute
+    inside = start <= minute < end if start < end else (minute >= start or minute < end)
+    shift = _shift_date(local, start, end)
+    shift_day = shift.weekday()
+    if not inside:
+        found.append(f"{reviewer} is outside working hours ({rev.hours} {rev.timezone}, it is {local:%H:%M} there)")
+    elif shift_day not in _days(rev.days, reviewer):
+        found.append(f"{reviewer} does not work on {DAY_NAMES[shift_day]} ({rev.days})")
+    t = now.timestamp()
+    if p.cooldown_minutes and rows:
+        last = max(float(r["at"]) for r in rows)
+        if t - last < p.cooldown_minutes * 60:
+            wait = int((p.cooldown_minutes * 60 - (t - last)) // 60) + 1
+            found.append(f"cooldown: last post was {int((t - last) // 60)} min ago, wait {wait} more min")
+    if p.daily_cap_per_reviewer:
+        today = sum(1 for r in rows if r["reviewer"] == reviewer
+                    and _shift_date(datetime.fromtimestamp(float(r["at"]), tz), start, end) == shift)
+        if today >= p.daily_cap_per_reviewer:
+            found.append(f"{reviewer} already got {today} request(s) today, cap {p.daily_cap_per_reviewer}")
+    if p.no_repeat_days:
+        recent = {l.lower() for r in rows if t - float(r["at"]) < p.no_repeat_days * 86400 for l in r["links"]}
+        again = [l for l in links if l.lower() in recent]
+        if again:
+            found.append(f"already requested in the last {p.no_repeat_days} days: {', '.join(again)}")
+    for cmd in p.link_checks if run_link_checks else []:
+        for link in links:
+            argv = [link if tok == "{link}" else tok for tok in shlex.split(cmd)]  # no shell: the link is one argument
+            try:
+                r = subprocess.run(argv, capture_output=True, timeout=120, env={**os.environ, "SCOPE_FIREWALL_LINK": link})
+                code, out = r.returncode, (r.stdout + r.stderr).decode(errors="replace")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                code, out = None, str(e)
+            if code != 0:
+                found.append(f"link check failed for {link}: `{cmd}` {'exited ' + str(code) if code is not None else 'could not run'}: {_tail(out, 2)}")
+    return found, links
+
+
+@contextlib.contextmanager
+def _ledger_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def post_command(a) -> int:
+    p = PostPolicy.load(a.config)
+    try:
+        text = sys.stdin.read() if str(a.text) == "-" else a.text.read_text()
+    except UnicodeDecodeError:
+        raise SetupError("the post text is not UTF-8")
+    if not text.strip():
+        raise SetupError("the post text is empty")
+    ledger = Path(_expand(p.ledger))
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    if a.post_cmd == "check":
+        try:
+            now = datetime.fromisoformat(a.now) if a.now else _now()
+        except ValueError:
+            raise SetupError(f"--now {a.now!r} is not an ISO time")
+        if now.tzinfo is None:
+            raise SetupError("--now needs a timezone, e.g. 2027-01-05T17:00:00+00:00")
+        found, links = check_post(p, a.reviewer, text, now, read_ledger(ledger))
+        for x in found:
+            print(f"REFUSE {x}")
+        print("post-gate: " + (f"refused ({len(found)})" if found else f"ok ({len(links)} link(s), sha256 {sha[:12]})"))
+        return 1 if found else 0
+    if not p.sender:
+        raise SetupError("[post] needs `sender` (the command that posts) before `post send` can run")
+    with _ledger_lock(ledger):  # check, send and record as one step, so two senders can't both slip past a limit
+        now = _now()
+        rows = read_ledger(ledger)
+        found, links = check_post(p, a.reviewer, text, now, rows)
+        if not found and p.link_checks:  # link checks can take minutes: check the clock rules again after them
+            now = _now()
+            found, links = check_post(p, a.reviewer, text, now, rows, run_link_checks=False)
+        if found:
+            for x in found:
+                print(f"REFUSE {x}")
+            print(f"post-gate: refused ({len(found)}); nothing was sent")
+            return 1
+        rows.append({"at": now.timestamp(), "reviewer": a.reviewer, "links": links, "sha256": sha, "state": "sending"})
+        _write_ledger(ledger, rows)  # recorded before sending, so a crash mid-send still counts
+        env = {**os.environ, "SCOPE_FIREWALL_POST_SHA256": sha, "SCOPE_FIREWALL_POST_REVIEWER": a.reviewer}
+        try:
+            code = subprocess.run(p.sender, input=text.encode(), env=env).returncode
+        except OSError as e:
+            rows.pop()  # the sender never started, so nothing went out
+            _write_ledger(ledger, rows)
+            raise SetupError(f"sender could not start: {e}")
+        rows[-1]["state"] = "sent" if code == 0 else f"failed (exit {code})"
+        _write_ledger(ledger, rows)
+    if code != 0:
+        print(f"post-gate: sender exited {code}. The attempt still counts, because the post may have gone out. "
+              f"If you know nothing was posted, delete its line from {ledger}.")
+        return 3
+    print(f"post-gate: sent and recorded ({', '.join(links)})")
+    return 0
+
+
 HOOK_MARK = "# installed by scope-firewall"
 HOOK = f"""#!/bin/sh
 {HOOK_MARK}
@@ -1096,8 +1439,20 @@ def main(argv: list[str] | None = None) -> int:
     ci = sub.add_parser("ci", help="apply the repository policy to the commits since --base (for pull requests)")
     ci.add_argument("--base", required=True, help="base branch or commit of the pull request")
     ci.add_argument("--policy", default=".scope-firewall/policy.toml")
+    po = sub.add_parser("post", help="check a review request against a job's rules, then send and record it")
+    posub = po.add_subparsers(dest="post_cmd", required=True)
+    for name, text in (("check", "only check; exit 1 with reasons if it may not be sent now"),
+                       ("send", "check, run the job's sender with the post on stdin, and record it")):
+        pp = posub.add_parser(name, help=text)
+        pp.add_argument("--config", type=Path, required=True, help="job rules: a TOML file with a [post] table")
+        pp.add_argument("--reviewer", required=True)
+        pp.add_argument("--text", type=Path, required=True, help="post text file, or - for stdin")
+        if name == "check":  # send always uses the real clock
+            pp.add_argument("--now", help="ISO time with timezone, for dry runs")
     a = ap.parse_args(argv)
     try:
+        if a.cmd == "post":
+            return post_command(a)
         if a.cmd == "hook":
             out, code = run_hook(sys.stdin.read())
             if out:

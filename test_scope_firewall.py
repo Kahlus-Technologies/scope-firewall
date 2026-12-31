@@ -2,11 +2,14 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import scope_firewall as sf
 
@@ -690,6 +693,298 @@ class Globs(unittest.TestCase):
         self.assertTrue(sf.matches("x/y/c.py", ["**/*.py"]))
         self.assertFalse(sf.matches("a/b/c.py", ["a/*.py"]))
         self.assertFalse(sf.matches("src/price.pyc", ["src/price.py"]))
+
+
+POST = """Fixed the date filter. Please review https://git.example.com/acme/app/-/merge_requests/12
+Ticket: APP-77
+What went wrong: picking a date range cleared the list.
+Now: the list keeps the range after a refresh.
+What to check: filters.ts and its test.
+"""
+MR = "https://git.example.com/acme/app/-/merge_requests/"
+MONDAY_NOON_KARACHI = "2027-01-04T07:00:00+00:00"
+SENDER_CODE = ('import os, sys, time; data = sys.stdin.read(); time.sleep(float(os.environ.get("SLEEP", "0"))); '
+               'open(os.environ["OUT"], "w").write(data); sys.exit(int(os.environ.get("CODE", "0")))')
+
+
+def at(iso):
+    return sf.datetime.fromisoformat(iso)
+
+
+class PostGate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.ledger = self.dir / "posts.jsonl"
+        self.config = self.dir / "job.toml"
+        self.out = self.dir / "sent.txt"
+        self.set_config()
+        self.text = self.dir / "post.md"
+        self.text.write_text(POST)
+        self.env = mock.patch.dict(os.environ, {"OUT": str(self.out)})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def set_config(self, extra=""):
+        self.config.write_text(f'''
+[post]
+link_pattern = '(?i)https://git\\.example\\.com/(?:(?!\\.{{1,2}}/)[\\w.-]+/)+-/merge_requests/[1-9]\\d*'
+allow_other_urls = false
+sender = ['{sys.executable}', '-c', '{SENDER_CODE}']
+required_sections = ["What went wrong:", "Now:", "What to check:"]
+ticket_pattern = '^Ticket:[ \\t]*(APP-\\d+|none[ \\t]*-[ \\t]*[^\\W\\d_]{{3,}}.*)$'
+cooldown_minutes = 45
+daily_cap_per_reviewer = 2
+ledger = "{self.ledger}"
+{extra}
+[post.reviewers.sam]
+timezone = "Asia/Karachi"
+hours = "10:00-19:00"
+days = "mon-fri"
+
+[post.reviewers.kim]
+timezone = "Asia/Karachi"
+hours = "00:00-24:00"
+days = "mon-fri"
+
+[post.reviewers.night]
+timezone = "UTC"
+hours = "22:00-06:00"
+days = "mon-fri"
+
+[post.reviewers.any]
+timezone = "UTC"
+''')
+
+    def cli(self, cmd, text=None, now=MONDAY_NOON_KARACHI, reviewer="sam"):
+        if text is not None:
+            self.text.write_text(text)
+        argv = ["post", cmd, "--config", str(self.config), "--reviewer", reviewer, "--text", str(self.text)]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if cmd == "check":
+                code = sf.main(argv + ["--now", now])
+            else:  # send always reads the real clock; tests pin it here
+                with mock.patch.object(sf, "_now", return_value=at(now)):
+                    code = sf.main(argv)
+        return code, out.getvalue() + err.getvalue()
+
+    def add_row(self, when, reviewer="sam", link=MR + "9", state="sent"):
+        t = at(when).timestamp() if isinstance(when, str) else at(MONDAY_NOON_KARACHI).timestamp() - when * 60
+        with open(self.ledger, "a") as fh:
+            fh.write(json.dumps({"at": t, "reviewer": reviewer, "links": [link], "sha256": "x", "state": state}) + "\n")
+
+    def test_good_post_passes(self):
+        code, out = self.cli("check")
+        self.assertEqual(code, 0, out)
+
+    def test_one_change_per_post(self):
+        code, out = self.cli("check", text=POST.replace("12\n", f"12 and {MR}13\n"))
+        self.assertIn("at most 1 change", out)
+        code, out = self.cli("check", text=POST.replace(MR + "12", f"[a]({MR}12),[b]({MR}13)"))
+        self.assertIn("at most 1 change", out)  # two markdown links glued together are still two
+        code, out = self.cli("check", text=POST.replace(MR + "12", "!12"))
+        self.assertIn("needs at least 1 change link", out)
+
+    def test_same_change_in_other_case_counts_as_a_repeat(self):
+        self.add_row(60 * 24 * 2, link=MR + "12")
+        code, out = self.cli("check", text=POST.replace(MR + "12", (MR + "12").upper()))
+        self.assertIn("already requested", out)
+
+    def test_sections_must_exist_differ_and_say_something(self):
+        code, out = self.cli("check", text=POST.replace("What to check: filters.ts and its test.\n", ""))
+        self.assertIn("missing or empty section(s): What to check:", out)
+        code, out = self.cli("check", text=POST.replace("the list keeps the range after a refresh.",
+                                                        "picking a date range cleared the list."))
+        self.assertIn("sections repeat each other", out)
+        code, out = self.cli("check", text=POST.replace("the list keeps the range after a refresh.", "."))
+        self.assertIn("missing or empty section(s): Now:", out)
+        md = POST.replace("Now:", "**Now**:").replace("What to check:", "- What to check:")
+        self.assertEqual(self.cli("check", text=md)[0], 0)
+
+    def test_ticket_or_reason_on_the_same_line(self):
+        code, out = self.cli("check", text=POST.replace("Ticket: APP-77", "Ticket: none"))
+        self.assertIn("ticket_pattern", out)
+        code, out = self.cli("check", text=POST.replace("Ticket: APP-77", "Ticket: none -"))
+        self.assertIn("ticket_pattern", out)  # the next line is not the reason
+        self.assertIn("ticket_pattern", self.cli("check", text=POST.replace("Ticket: APP-77", "Ticket: none - ."))[1])
+        self.assertEqual(self.cli("check", text=POST.replace("Ticket: APP-77", "Ticket: none - found while testing"))[0], 0)
+
+    def test_ticket_line_is_not_section_content(self):
+        text = POST.replace("Ticket: APP-77\n", "").replace("What to check: filters.ts and its test.\n",
+                                                             "What to check:\nTicket: APP-77\n")
+        self.assertIn("missing or empty section(s): What to check:", self.cli("check", text=text)[1])
+
+    def test_other_links_and_disguised_links_are_refused(self):
+        for bad in ("http://git.example.com/acme/app/-/merge_requests/13",
+                    "https://git.example.com:443/acme/app/-/merge_requests/13",
+                    MR + "013",
+                    "https://git.example.com/acme/x/../app/-/merge_requests/12",
+                    "https://git.example.com/acme//app/-/merge_requests/13",
+                    "https://evil.example.org/x"):
+            out = self.cli("check", text=POST.replace("filters.ts", f"filters.ts ({bad})"))[1]
+            self.assertIn("other than the change link", out, bad)
+
+    def test_a_markdown_divider_does_not_hang_the_check(self):
+        start = time.time()
+        code, out = self.cli("check", text="-" * 32 + "\n" + POST)  # took minutes with the old pattern
+        self.assertLess(time.time() - start, 2)
+        self.assertEqual(code, 0, out)
+
+    def test_home_change_does_not_move_the_history(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.dir)}):
+            self.assertFalse(sf._expand("~/posts.jsonl").startswith(str(self.dir)))
+
+    def test_link_checks_see_the_link_as_written(self):
+        self.set_config(f'''link_checks = ["{sys.executable} -c 'import sys; sys.exit(0 if \\"ACME\\" in sys.argv[1] else 3)' {{link}}"]''')
+        self.assertEqual(self.cli("check", text=POST.replace("/acme/", "/ACME/"))[0], 0)
+
+    def test_night_shift_cap_spans_midnight(self):
+        self.add_row("2027-01-08T23:00:00+00:00", reviewer="night")  # Friday shift
+        self.add_row("2027-01-09T01:00:00+00:00", reviewer="night")  # still the Friday shift
+        self.assertIn("cap 2", self.cli("check", reviewer="night", now="2027-01-09T03:00:00+00:00")[1])
+
+    def test_hours_and_days_use_the_reviewers_timezone(self):
+        self.assertIn("outside working hours", self.cli("check", now="2027-01-04T16:00:00+00:00")[1])  # 21:00 there
+        self.assertIn("does not work on sat", self.cli("check", now="2027-01-02T07:00:00+00:00")[1])
+        self.assertEqual(self.cli("check", reviewer="kim", now="2027-01-03T20:00:00+00:00")[0], 0)  # Mon 01:00 there
+        self.assertIn("does not work on sat", self.cli("check", reviewer="kim", now="2027-01-08T20:00:00+00:00")[1])
+        self.assertIn("unknown reviewer 'pat'", self.cli("check", reviewer="pat")[1])
+
+    def test_night_shift_belongs_to_the_day_it_starts(self):
+        self.assertEqual(self.cli("check", reviewer="night", now="2027-01-09T02:00:00+00:00")[0], 0)  # Fri shift
+        self.assertIn("does not work on sun", self.cli("check", reviewer="night", now="2027-01-04T02:00:00+00:00")[1])
+
+    def test_cooldown_daily_cap_and_no_repeat(self):
+        self.add_row(10)
+        self.assertIn("cooldown", self.cli("check")[1])
+        self.ledger.unlink()
+        self.add_row(120)
+        self.add_row(60)
+        self.assertIn("cap 2", self.cli("check")[1])
+        self.ledger.unlink()
+        self.add_row(60 * 24 * 2, link=MR + "12")
+        self.assertIn("already requested", self.cli("check")[1])
+        self.ledger.unlink()
+        self.add_row(120, reviewer="any")
+        self.add_row(60, reviewer="any")
+        self.assertEqual(self.cli("check")[0], 0)  # another reviewer's load doesn't count against sam
+
+    def test_cap_counts_the_reviewers_own_day(self):
+        self.add_row("2027-01-03T20:00:00+00:00")  # Sunday in UTC, Monday 01:00 in Karachi
+        self.add_row("2027-01-03T21:00:00+00:00")
+        self.assertIn("cap 2", self.cli("check")[1])
+
+    def test_forbidden_text_ignores_case_and_line_breaks(self):
+        self.set_config('forbid = ["no push or post has been made"]')
+        code, out = self.cli("check", text=POST + "No push or\npost has been made.\n")
+        self.assertIn("forbidden text", out)
+
+    def test_link_checks_run_per_link_without_a_shell(self):
+        self.set_config(f'''link_checks = ["{sys.executable} -c 'import sys; sys.exit(0 if sys.argv[1].endswith(\\"/12\\") else 3)' {{link}}"]''')
+        self.assertEqual(self.cli("check")[0], 0)
+        self.assertIn("link check failed", self.cli("check", text=POST.replace("/12", "/13"))[1])
+        # a permissive pattern and a quoted placeholder: the link still must not reach a shell
+        self.set_config_line('link_checks = ["/bin/echo \\"{link}\\""]', "link_pattern = 'https://x/\\S+'")
+        os.chdir(self.dir)
+        try:
+            self.cli("check", text=POST.replace(MR + "12", "https://x/$(>pwned)"))  # a shell would create ./pwned
+        finally:
+            os.chdir("/")
+        self.assertFalse((self.dir / "pwned").exists())
+
+    def set_config_line(self, line, pattern_line):
+        text = self.config.read_text()
+        text = re.sub(r"(?m)^link_pattern = .*$", lambda _: pattern_line, text)
+        text = re.sub(r"(?m)^link_checks = .*$", lambda _: line, text)
+        self.config.write_text(text)
+
+    def test_bad_link_check_commands_are_refused(self):
+        for cmd in ["/bin/sh -c 'echo {link}'", "/bin/echo 'unclosed"]:
+            self.set_config(f"link_checks = [{json.dumps(cmd)}]")
+            self.assertEqual(self.cli("check")[0], 2, cmd)
+
+    def test_relative_paths_are_refused(self):
+        for extra in ['link_checks = ["./scripts/ready {link}"]']:
+            self.set_config(extra)
+            self.assertEqual(self.cli("check")[0], 2)
+        self.config.write_text(self.config.read_text().replace(f'ledger = "{self.ledger}"', 'ledger = "posts.jsonl"')
+                               .replace('link_checks = ["./scripts/ready {link}"]', ''))
+        self.assertEqual(self.cli("check")[0], 2)
+        self.set_config()
+        self.config.write_text(self.config.read_text().replace(f"sender = ['{sys.executable}'", "sender = ['python3'"))
+        self.assertEqual(self.cli("check")[0], 2)
+
+    def test_send_takes_no_clock_and_no_command(self):
+        for extra in (["--now", MONDAY_NOON_KARACHI], ["--", "/bin/sh", "-c", "true"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                sf.main(["post", "send", "--config", str(self.config), "--reviewer", "sam", "--text", str(self.text), *extra])
+
+    def test_send_posts_and_records(self):
+        code, out = self.cli("send")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.out.read_text(), POST)
+        rows = sf.read_ledger(self.ledger)
+        self.assertEqual((rows[0]["links"], rows[0]["state"]), ([MR.lower() + "12"], "sent"))
+
+    def test_failed_send_still_counts(self):
+        with mock.patch.dict(os.environ, {"CODE": "5"}):
+            code, out = self.cli("send")
+        self.assertEqual(code, 3)
+        self.assertEqual(sf.read_ledger(self.ledger)[0]["state"], "failed (exit 5)")
+        self.assertIn("cooldown", self.cli("check", now="2027-01-04T07:10:00+00:00")[1])
+
+    def test_interrupted_send_counts(self):
+        self.add_row(5, link=MR + "12", state="sending")
+        out = self.cli("check")[1]
+        self.assertIn("cooldown", out)
+        self.assertIn("already requested", out)
+
+    def test_refused_post_never_reaches_the_sender(self):
+        code, out = self.cli("send", now="2027-01-04T16:00:00+00:00")
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was sent", out)
+        self.assertFalse(self.out.exists())
+
+    def test_bad_ledger_fails_closed(self):
+        for bad in ("{not json\n", '{"at": NaN, "reviewer": "sam", "links": []}\n', "5\n",
+                    '{"at": 1e20, "reviewer": "sam", "links": []}\n'):
+            self.ledger.write_text(bad)
+            code, out = self.cli("send")
+            self.assertEqual(code, 2, bad)
+            self.assertIn("not a valid post record", out)
+            self.assertFalse(self.out.exists())
+
+    def test_two_senders_at_once_only_one_gets_through(self):
+        # a slow link check keeps both senders inside the check at the same moment
+        self.set_config(f'''link_checks = ["{sys.executable} -c 'import time; time.sleep(1)' {{link}}"]''')
+        script = str(Path(sf.__file__).resolve())
+        cmd = [sys.executable, script, "post", "send", "--config", str(self.config), "--reviewer", "any",
+               "--text", str(self.text)]
+        procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for _ in range(2)]
+        for p in procs:
+            p.communicate()
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 1])
+        self.assertEqual(len(sf.read_ledger(self.ledger)), 1)
+
+    def test_bad_input_is_a_setup_error(self):
+        self.set_config('surprise = 1')
+        self.assertEqual(self.cli("check")[0], 2)
+        self.set_config()
+        self.config.write_text(self.config.read_text().replace("Asia/Karachi", "Mars/Base", 1))
+        code, out = self.cli("check")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown timezone", out)
+        self.set_config()
+        self.text.write_bytes(b"\xff\xfe not utf-8")
+        self.assertEqual(self.cli("check")[0], 2)
+
+    def test_oversized_post_is_refused_quickly(self):
+        code, out = self.cli("check", text=POST + (MR + "12 ") * 20000)
+        self.assertIn("limit 4000", out)
 
 
 if __name__ == "__main__":

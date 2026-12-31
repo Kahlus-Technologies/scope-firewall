@@ -1,0 +1,48 @@
+# Rules for review requests in one job. Keep this file outside the repo and out of
+# the agent's reach (for example ~/.config/scope-firewall/jobs/acme.toml): it names
+# people, links and the command that posts.
+
+[post]
+# The command that posts. It gets the post on stdin. The first item must be an absolute path.
+sender = ["/usr/local/bin/acme-post-review"]
+
+# A link to the change under review. Links are compared ignoring case. Path parts like
+# "." and ".." are left out so the same change can't be written two ways.
+link_pattern = '(?i)https://git\.example\.com/(?:(?!\.{1,2}/)[\w.-]+/)+-/merge_requests/[1-9]\d*'
+max_links = 1                  # one change per post
+allow_other_urls = false       # any other URL is refused, so a second change can't hide
+
+# Sections every post needs. Each must have real words and differ from the others.
+required_sections = ["What went wrong:", "Now:", "What to check:"]
+
+# A ticket ID, or a plain reason there is none, on the same line.
+ticket_pattern = '^Ticket:[ \t]*(APP-\d+|none[ \t]*-[ \t]*[^\W\d_]{3,}.*)$'
+
+# Text that must never go out, like notes meant for you. Case and line breaks are ignored.
+forbid = ["No push or post has been made", "TODO"]
+
+max_chars = 4000
+cooldown_minutes = 45          # gap between any two posts
+daily_cap_per_reviewer = 5     # counted in the reviewer's own day
+no_repeat_days = 7             # don't ask about the same change twice in a week
+
+# Run once per link before sending, without a shell. {link} must be a whole argument; the link
+# is also in SCOPE_FIREWALL_LINK. Exit 0 means ok. Absolute paths only.
+link_checks = ["/usr/local/bin/acme-change-is-ready {link}"]
+
+ledger = "~/.local/state/scope-firewall/acme-posts.jsonl"
+
+[post.reviewers.sam]
+timezone = "Asia/Karachi"
+hours = "10:00-19:00"
+days = "mon-fri"
+
+[post.reviewers.lee]
+timezone = "America/Los_Angeles"
+hours = "09:00-17:30"
+days = "mon-fri"
+
+[post.reviewers.ops]           # a night shift belongs to the day it starts: Fri 22:00 to Sat 06:00 counts as Friday
+timezone = "UTC"
+hours = "22:00-06:00"
+days = "mon-fri"

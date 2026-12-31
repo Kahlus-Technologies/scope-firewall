@@ -114,6 +114,32 @@ It plants known mistakes in a scratch copy of your repo: a deleted assertion, a 
 
 A real run with Claude Haiku as the reviewer caught 4 of 4. The firewall caught the 3 of those it's built for.
 
+## Review requests: one at a time, inside the reviewer's hours
+
+An agent that opens changes can also flood a reviewer: 13 requests in one message at 9 PM, the same fix asked about twice, a note meant for you pasted into the post. `post` checks a review request against one job's rules, then posts it with that job's sender:
+
+```
+scope-firewall post check --config ~/.config/scope-firewall/jobs/acme.toml --reviewer sam --text post.md
+scope-firewall post send  --config ~/.config/scope-firewall/jobs/acme.toml --reviewer sam --text post.md
+```
+
+- **One change per post**: the number of links matching your `link_pattern`, compared ignoring case. With `allow_other_urls = false`, any other URL is refused too, so a second change can't hide behind `http://`, a port or an odd path.
+- **The sections you require**, each with real words and not a word-for-word copy of another, plus a ticket ID or a plain reason there's none on the same line.
+- **The reviewer's hours and days** in the reviewer's own timezone. A night shift counts as the day it starts.
+- **A gap between posts, a daily cap per reviewer** (counted in the reviewer's day), and no second request about the same change within a week.
+- **Your own checks per link**, like "CI is green" or "it isn't a draft", as commands in `link_checks`. They run without a shell and `{link}` must be a whole argument, so a link can't inject a command.
+
+How `send` behaves:
+- The sender, the rules and the record file come from the job file, and `send` always uses the real clock (`--now` is for `check` dry runs only).
+- A refused post never reaches the sender.
+- Each attempt is recorded before the sender runs and counts toward the limits even if the sender fails, because it may have posted anyway. If you know nothing went out, delete that line from the record file.
+- Checking, sending and recording happen under one lock, so two senders at once can't both slip past the same cooldown or cap.
+- A damaged record file stops sending instead of being skipped.
+
+Example job file: [`examples/post-gate.toml`](examples/post-gate.toml). The tool knows nothing about any company: names, links and the sender all live in that file.
+
+This only holds if the agent can't choose the job file, edit it, or call the sender itself: whoever picks `--config` picks the sender. Run `post send` through a wrapper owned by another user that fixes `--config` (for example a `sudo` rule for one script), and have the sender refuse anything else. It gets `SCOPE_FIREWALL_POST_SHA256`, the hash of the exact text, to compare against what it's asked to post.
+
 ## The task contract
 
 ```toml
@@ -148,7 +174,7 @@ Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly al
 python -m unittest -v
 ```
 
-65 tests. Five adversarial review rounds by separate review agents, plus live runs with Claude Code, Codex and a real pull request.
+93 tests. Seven adversarial review rounds by separate review agents, plus live runs with Claude Code, Codex and a real pull request.
 
 ## Credits
 

@@ -18,12 +18,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import math
 import os
-import pwd
 import re
 import secrets
 import shlex
@@ -1159,6 +1157,10 @@ class PostPolicy:
 def _expand(path: str) -> str:
     """~ means the account's real home, not $HOME, so changing $HOME can't point at an empty history."""
     if path == "~" or path.startswith("~/"):
+        try:
+            import pwd  # Unix only
+        except ImportError:
+            return os.path.expanduser(path)
         return pwd.getpwuid(os.getuid()).pw_dir + path[1:]
     return path
 
@@ -1333,6 +1335,10 @@ def check_post(p: PostPolicy, reviewer: str, text: str, now: datetime, rows: lis
 
 @contextlib.contextmanager
 def _ledger_lock(path: Path):
+    try:
+        import fcntl  # Unix only; the rest of the tool doesn't need it
+    except ImportError:
+        raise SetupError("`post send` needs file locking that this system doesn't have (Linux or macOS only)")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_name(path.name + ".lock"), "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)

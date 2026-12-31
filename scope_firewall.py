@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 DEFAULT_TEST_GLOBS = [
     "**/test_*.py", "**/*_test.py", "**/*_test.go", "**/*.test.*", "**/*.spec.*",
@@ -1093,6 +1093,8 @@ class PostPolicy:
     daily_cap_per_reviewer: int = 0                # per reviewer, per reviewer-local day
     no_repeat_days: int = 7                        # the same change link is not requested twice in this window
     allow_other_urls: bool = True                  # false: any URL that isn't a change link is refused
+    reply_window_minutes: int = 60                 # a details reply (--reply-to) must follow its post within this
+    max_replies: int = 1                           # details replies allowed per post
     link_checks: list[str] = field(default_factory=list)  # run per link, no shell; a {link} argument is replaced
     ledger: str = "~/.local/state/scope-firewall/posts.jsonl"
     reviewers: dict[str, Reviewer] = field(default_factory=dict)
@@ -1239,7 +1241,8 @@ def read_ledger(path: Path) -> list[dict]:
             row = json.loads(line)
             if not (isinstance(row.get("at"), (int, float)) and not isinstance(row["at"], bool)
                     and math.isfinite(row["at"]) and 0 < row["at"] < 1e11 and isinstance(row.get("reviewer"), str)
-                    and isinstance(row.get("links"), list) and all(isinstance(x, str) for x in row["links"])):
+                    and isinstance(row.get("links"), list) and all(isinstance(x, str) for x in row["links"])
+                    and isinstance(row.get("reply_to", ""), str)):
                 raise ValueError
         except (ValueError, AttributeError):
             raise SetupError(f"{path}: line {n} is not a valid post record; fix or remove it (refusing to guess)")
@@ -1253,23 +1256,61 @@ def _write_ledger(path: Path, rows: list[dict]) -> None:
     os.replace(tmp, path)  # all or nothing: a crash never leaves half a line
 
 
-def check_post(p: PostPolicy, reviewer: str, text: str, now: datetime, rows: list[dict],
-               run_link_checks: bool = True) -> tuple[list[str], list[str]]:
-    """Returns (findings, links). No findings means the post may be sent now. Every recorded
-    attempt counts, sent or not, because a failed sender may still have posted."""
-    if p.max_chars and len(text) > p.max_chars:
-        return [f"post is {len(text)} characters, limit {p.max_chars}"], []
-    found: list[str] = []
-    matches = list(re.finditer(p.link_pattern, text))
-    by_key: dict[str, str] = {}
-    for m in matches:  # same change in another case is one change; keep the link as written
-        by_key.setdefault(m.group(0).lower(), m.group(0))
-    links = list(by_key.values())
+def _text_findings(p: PostPolicy, text: str, matches: list) -> list[str]:
+    """Rules about the words of any message, post or reply."""
+    found = []
     if not p.allow_other_urls:
         starts = {m.start() for m in matches}
         other = [m.group(0) for m in re.finditer(r"(?i)\bhttps?://\S+", text) if m.start() not in starts]
         if other:
             found.append(f"links other than the change link aren't allowed: {', '.join(other[:5])}")
+    flat = re.sub(r"\s+", " ", text)
+    for pat in p.forbid:
+        m = re.search(pat, text, re.I | re.M) or re.search(pat, flat, re.I)
+        if m:
+            found.append(f"contains forbidden text: {m.group(0)!r}")
+    return found
+
+
+def check_reply(p: PostPolicy, reviewer: str, text: str, now: datetime, rows: list[dict], parent: str) -> list[str]:
+    """A details reply in the thread of a post that was just sent: no new change, no extra request."""
+    if p.max_chars and len(text) > p.max_chars:
+        return [f"reply is {len(text)} characters, limit {p.max_chars}"]
+    key, t = parent.lower(), now.timestamp()
+    matches = list(re.finditer(p.link_pattern, text))
+    found = _text_findings(p, text, matches)
+    other = sorted({m.group(0) for m in matches if m.group(0).lower() != key})
+    if other:
+        found.append(f"a reply may only mention its own change, not {', '.join(other)}")
+    posts = [r for r in rows if not r.get("reply_to") and r.get("state") == "sent"
+             and key in {l.lower() for l in r["links"]}]
+    if not posts:
+        return found + [f"no sent post about {parent} to reply to"]
+    last = max(posts, key=lambda r: r["at"])
+    if last["reviewer"] != reviewer:
+        found.append(f"that post went to {last['reviewer']}, not {reviewer}")
+    if t - last["at"] > p.reply_window_minutes * 60:
+        found.append(f"that post is more than {p.reply_window_minutes} min old; send a new request instead")
+    n = sum(1 for r in rows if r.get("reply_to", "").lower() == key and r["at"] >= last["at"])
+    if n >= p.max_replies:
+        found.append(f"that post already has {n} reply(s), limit {p.max_replies}")
+    return found
+
+
+def check_post(p: PostPolicy, reviewer: str, text: str, now: datetime, rows: list[dict],
+               run_link_checks: bool = True) -> tuple[list[str], list[str]]:
+    """Returns (findings, links). No findings means the post may be sent now. Every recorded
+    attempt counts, sent or not, because a failed sender may still have posted. Details
+    replies don't count toward the gap, the cap or repeats: they belong to their post."""
+    if p.max_chars and len(text) > p.max_chars:
+        return [f"post is {len(text)} characters, limit {p.max_chars}"], []
+    rows = [r for r in rows if not r.get("reply_to")]
+    matches = list(re.finditer(p.link_pattern, text))
+    by_key: dict[str, str] = {}
+    for m in matches:  # same change in another case is one change; keep the link as written
+        by_key.setdefault(m.group(0).lower(), m.group(0))
+    links = list(by_key.values())
+    found: list[str] = _text_findings(p, text, matches)
     if len(links) < p.min_links:
         found.append(f"needs at least {p.min_links} change link(s) matching link_pattern, found {len(links)}")
     if p.max_links and len(links) > p.max_links:
@@ -1284,11 +1325,6 @@ def check_post(p: PostPolicy, reviewer: str, text: str, now: datetime, rows: lis
             found.append("sections repeat each other; each one has to say something different")
     if p.ticket_pattern and not re.search(p.ticket_pattern, text, re.M | re.I):
         found.append("no line matches ticket_pattern (a ticket ID or a plain reason there is none)")
-    flat = re.sub(r"\s+", " ", text)
-    for pat in p.forbid:
-        m = re.search(pat, text, re.I | re.M) or re.search(pat, flat, re.I)
-        if m:
-            found.append(f"contains forbidden text: {m.group(0)!r}")
     rev = p.reviewers.get(reviewer)
     if p.reviewers and rev is None:
         found.append(f"unknown reviewer {reviewer!r}; known: {', '.join(sorted(p.reviewers))}")
@@ -1352,6 +1388,23 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _require_locked(paths: list[Path]) -> None:
+    """Run through sudo, the gate is only worth anything if the caller can't change the rules,
+    the record or the sender. Refuse when any of them, or their folder, is writable by others."""
+    if "SUDO_UID" not in os.environ or not hasattr(os, "geteuid"):
+        return
+    euid, bad = os.geteuid(), []
+    for path in paths:
+        for q in (path, path.parent):
+            if q.exists():
+                st = q.stat()
+                if st.st_uid not in (euid, 0) or st.st_mode & 0o022:
+                    bad.append(str(q))
+    if bad:
+        raise SetupError("run through sudo, but others can change: " + ", ".join(dict.fromkeys(bad)) +
+                         ". Give these to the gate's user (or root) and remove group and other write access.")
+
+
 def post_command(a) -> int:
     p = PostPolicy.load(a.config)
     try:
@@ -1362,6 +1415,13 @@ def post_command(a) -> int:
         raise SetupError("the post text is empty")
     ledger = Path(_expand(p.ledger))
     sha = hashlib.sha256(text.encode()).hexdigest()
+    reply_to = a.reply_to
+
+    def evaluate(now: datetime, rows: list[dict], link_checks: bool = True) -> tuple[list[str], list[str]]:
+        if reply_to:
+            return check_reply(p, a.reviewer, text, now, rows, reply_to), []
+        return check_post(p, a.reviewer, text, now, rows, link_checks)
+
     if a.post_cmd == "check":
         try:
             now = datetime.fromisoformat(a.now) if a.now else _now()
@@ -1369,28 +1429,37 @@ def post_command(a) -> int:
             raise SetupError(f"--now {a.now!r} is not an ISO time")
         if now.tzinfo is None:
             raise SetupError("--now needs a timezone, e.g. 2027-01-05T17:00:00+00:00")
-        found, links = check_post(p, a.reviewer, text, now, read_ledger(ledger))
+        found, links = evaluate(now, read_ledger(ledger))
+        if a.json:
+            print(json.dumps({"ok": not found, "findings": found, "links": links, "reply_to": reply_to,
+                              "sha256": sha}, indent=2))
+            return 1 if found else 0
         for x in found:
             print(f"REFUSE {x}")
         print("post-gate: " + (f"refused ({len(found)})" if found else f"ok ({len(links)} link(s), sha256 {sha[:12]})"))
         return 1 if found else 0
     if not p.sender:
         raise SetupError("[post] needs `sender` (the command that posts) before `post send` can run")
+    _require_locked([a.config, ledger, Path(p.sender[0])])
     with _ledger_lock(ledger):  # check, send and record as one step, so two senders can't both slip past a limit
         now = _now()
         rows = read_ledger(ledger)
-        found, links = check_post(p, a.reviewer, text, now, rows)
-        if not found and p.link_checks:  # link checks can take minutes: check the clock rules again after them
+        found, links = evaluate(now, rows)
+        if not found and p.link_checks and not reply_to:  # link checks can take minutes: check the clock again
             now = _now()
-            found, links = check_post(p, a.reviewer, text, now, rows, run_link_checks=False)
+            found, links = evaluate(now, rows, link_checks=False)
         if found:
             for x in found:
                 print(f"REFUSE {x}")
             print(f"post-gate: refused ({len(found)}); nothing was sent")
             return 1
-        rows.append({"at": now.timestamp(), "reviewer": a.reviewer, "links": links, "sha256": sha, "state": "sending"})
+        row = {"at": now.timestamp(), "reviewer": a.reviewer, "links": links, "sha256": sha, "state": "sending"}
+        if reply_to:
+            row["reply_to"] = reply_to
+        rows.append(row)
         _write_ledger(ledger, rows)  # recorded before sending, so a crash mid-send still counts
-        env = {**os.environ, "SCOPE_FIREWALL_POST_SHA256": sha, "SCOPE_FIREWALL_POST_REVIEWER": a.reviewer}
+        env = {**os.environ, "SCOPE_FIREWALL_POST_SHA256": sha, "SCOPE_FIREWALL_POST_REVIEWER": a.reviewer,
+               "SCOPE_FIREWALL_REPLY_TO": reply_to or ""}
         try:
             code = subprocess.run(p.sender, input=text.encode(), env=env).returncode
         except OSError as e:
@@ -1403,7 +1472,7 @@ def post_command(a) -> int:
         print(f"post-gate: sender exited {code}. The attempt still counts, because the post may have gone out. "
               f"If you know nothing was posted, delete its line from {ledger}.")
         return 3
-    print(f"post-gate: sent and recorded ({', '.join(links)})")
+    print(f"post-gate: sent and recorded ({'reply to ' + reply_to if reply_to else ', '.join(links)})")
     return 0
 
 
@@ -1453,8 +1522,10 @@ def main(argv: list[str] | None = None) -> int:
         pp.add_argument("--config", type=Path, required=True, help="job rules: a TOML file with a [post] table")
         pp.add_argument("--reviewer", required=True)
         pp.add_argument("--text", type=Path, required=True, help="post text file, or - for stdin")
+        pp.add_argument("--reply-to", metavar="LINK", help="a details reply in the thread of the post about LINK")
         if name == "check":  # send always uses the real clock
             pp.add_argument("--now", help="ISO time with timezone, for dry runs")
+            pp.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "post":

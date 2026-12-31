@@ -136,9 +136,20 @@ How `send` behaves:
 - Checking, sending and recording happen under one lock, so two senders at once can't both slip past the same cooldown or cap.
 - A damaged record file stops sending instead of being skipped.
 
-Example job file: [`examples/post-gate.toml`](examples/post-gate.toml). The tool knows nothing about any company: names, links and the sender all live in that file.
+**Details replies.** Many teams post a short request, then one reply in its thread with the details. `--reply-to <change link>` sends that reply: it must go to the same reviewer within `reply_window_minutes` (60) of a post that was really sent, it may mention only that change, and each post gets `max_replies` (1). Replies don't count toward the gap, the cap or repeats.
 
-This only holds if the agent can't choose the job file, edit it, or call the sender itself: whoever picks `--config` picks the sender. Run `post send` through a wrapper owned by another user that fixes `--config` (for example a `sudo` rule for one script), and have the sender refuse anything else. It gets `SCOPE_FIREWALL_POST_SHA256`, the hash of the exact text, to compare against what it's asked to post.
+`post check --json` prints the result for scripts. Example job file: [`examples/post-gate.toml`](examples/post-gate.toml). The tool knows nothing about any company: names, links and the sender all live in that file.
+
+### Setting it up so an agent can't go around it
+
+The gate only matters if the agent has no other way to post. Whoever picks `--config` picks the sender, and whoever can edit the record file can reset every limit. So:
+
+- **Give the agent one door.** [`examples/post-gate-wrapper.sh`](examples/post-gate-wrapper.sh) takes no arguments, fixes the job file, and reads only the reviewer and the text. A `sudo` rule lets the agent run it as a separate user and nothing else; the comments in the script have the exact commands.
+- **Lock the files to that user.** The job file, the record file and their folders must belong to the gate's user (or root) and be writable by nobody else. Run through `sudo`, `send` checks this and refuses if any of them, or the sender program, can be changed by others.
+- **Keep the chat credentials away from the agent.** If the agent's user can read the token the sender uses, it can post without the gate. Only the gate's user may read it.
+- **Make checks prove who said it.** A link check like "tests passed" must confirm who wrote the result (for example the review bot's account) and for which commit. A check that only looks for text in a comment can be faked by anyone who can comment.
+
+What it still can't do: it checks the form of a post, not whether it's true. "40 tests passed" passes even if the real number was 52. And a change's state can change in the seconds between the last link check and the send.
 
 ## The task contract
 
@@ -174,7 +185,7 @@ Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly al
 python -m unittest -v
 ```
 
-93 tests. Seven adversarial review rounds by separate review agents, plus live runs with Claude Code, Codex and a real pull request.
+97 tests, on Linux and macOS. Seven review rounds by separate review agents looking for ways around it: five on the firewall, two on the post gate. Plus live runs with Claude Code, Codex and a real pull request.
 
 ## Credits
 

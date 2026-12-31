@@ -759,10 +759,10 @@ days = "mon-fri"
 timezone = "UTC"
 ''')
 
-    def cli(self, cmd, text=None, now=MONDAY_NOON_KARACHI, reviewer="sam"):
+    def cli(self, cmd, text=None, now=MONDAY_NOON_KARACHI, reviewer="sam", extra=()):
         if text is not None:
             self.text.write_text(text)
-        argv = ["post", cmd, "--config", str(self.config), "--reviewer", reviewer, "--text", str(self.text)]
+        argv = ["post", cmd, "--config", str(self.config), "--reviewer", reviewer, "--text", str(self.text), *extra]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             if cmd == "check":
@@ -981,6 +981,55 @@ timezone = "UTC"
         self.set_config()
         self.text.write_bytes(b"\xff\xfe not utf-8")
         self.assertEqual(self.cli("check")[0], 2)
+
+    def test_details_reply_follows_its_post_without_counting_as_a_new_one(self):
+        self.assertEqual(self.cli("send")[0], 0)
+        details = "Details for the date filter fix: the range now lives in the URL. " + MR + "12\n"
+        reply = ("--reply-to", MR + "12")
+        code, out = self.cli("send", text=details, now="2027-01-04T07:05:00+00:00", extra=reply)
+        self.assertEqual(code, 0, out)  # inside the 45-minute gap, but it's a reply, not a new request
+        self.assertEqual(sf.read_ledger(self.ledger)[-1]["reply_to"], MR + "12")
+        self.assertIn("already has 1 reply", self.cli("check", text=details, now="2027-01-04T07:06:00+00:00", extra=reply)[1])
+        # the reply doesn't restart the gap: a new request 46 min after the post is fine
+        code, out = self.cli("check", text=POST.replace("/12", "/13"), now="2027-01-04T07:46:00+00:00")
+        self.assertEqual(code, 0, out)
+
+    def test_details_reply_limits(self):
+        reply = ("--reply-to", MR + "12")
+        details = "Details: the range now lives in the URL.\n"
+        self.assertIn("no sent post about", self.cli("check", text=details, extra=reply)[1])
+        self.add_row(5, link=MR + "12")
+        self.assertIn("went to sam, not kim", self.cli("check", text=details, reviewer="kim", extra=reply)[1])
+        self.assertIn("only mention its own change", self.cli("check", text=details + MR + "13\n", extra=reply)[1])
+        self.ledger.unlink()
+        self.add_row(120, link=MR + "12")
+        self.assertIn("more than 60 min old", self.cli("check", text=details, extra=reply)[1])
+        self.ledger.unlink()
+        self.add_row(5, link=MR + "12", state="failed (exit 1)")
+        self.assertIn("no sent post about", self.cli("check", text=details, extra=reply)[1])
+
+    def test_check_can_print_json(self):
+        code, out = self.cli("check", extra=("--json",))
+        data = json.loads(out)
+        self.assertEqual((code, data["ok"], data["links"]), (0, True, [MR + "12"]))
+        code, out = self.cli("check", now="2027-01-04T16:00:00+00:00", extra=("--json",))
+        self.assertFalse(json.loads(out)["ok"])
+
+    def test_run_through_sudo_needs_files_nobody_else_can_change(self):
+        sender = self.dir / "sender"
+        sender.write_text(f"#!{sys.executable}\n{SENDER_CODE}\n")
+        sender.chmod(0o755)
+        self.config.write_text(re.sub(r"(?m)^sender = .*$", lambda _: f"sender = ['{sender}']", self.config.read_text()))
+        self.config.chmod(0o644)
+        with mock.patch.dict(os.environ, {"SUDO_UID": "12345"}):
+            self.config.chmod(0o666)
+            code, out = self.cli("send")
+            self.assertEqual(code, 2)
+            self.assertIn("others can change", out)
+            self.assertFalse(self.out.exists())
+            self.config.chmod(0o644)
+            code, out = self.cli("send")
+            self.assertEqual(code, 0, out)
 
     def test_oversized_post_is_refused_quickly(self):
         code, out = self.cli("check", text=POST + (MR + "12 ") * 20000)

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>scope-firewall hero</title>
+<style>
+@font-face { font-family:'Inter Tight'; src:url(fonts/InterTight.ttf); font-weight:100 900; }
+@font-face { font-family:'Inter'; src:url(fonts/Inter-400.ttf); font-weight:400; }
+@font-face { font-family:'Inter'; src:url(fonts/Inter-500.ttf); font-weight:500; }
+:root { --ink:#f2f0eb; --mute:#b3aea5; --acc:#ffa62b; --rule:rgba(242,240,235,.24); }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:#000; }
+.s { position:relative; width:1920px; height:1080px; overflow:hidden; color:var(--ink); font-family:'Inter',sans-serif;
+     -webkit-font-smoothing:antialiased; font-feature-settings:'ss01','cv11'; }
+.s > img { position:absolute; inset:0; width:1920px; height:1080px; object-fit:cover; }
+.shade { position:absolute; left:0; right:0; top:0; height:640px;
+         background:linear-gradient(180deg, rgba(4,5,8,.94) 0%, rgba(4,5,8,.7) 55%, rgba(4,5,8,0) 100%); }
+.bshade { position:absolute; left:0; right:0; bottom:0; height:220px; background:linear-gradient(0deg, rgba(4,5,8,.92), rgba(4,5,8,0)); }
+h1 { position:absolute; left:96px; top:84px; font-family:'Inter Tight'; font-weight:500; font-size:168px; line-height:.94; letter-spacing:-0.05em; }
+.sub { position:absolute; left:96px; top:300px; width:1640px; font-family:'Inter Tight'; font-weight:500; font-size:64px; line-height:1.06; letter-spacing:-0.03em; }
+.acc { color:var(--acc); }
+.foot { position:absolute; left:96px; right:96px; bottom:44px; display:flex; justify-content:space-between; gap:48px;
+        border-top:1px solid var(--rule); padding-top:14px; font-size:19px; color:var(--mute); }
+</style></head>
+<body><section class="s">
+  <img src="img/argentina-fire.jpg" alt="">
+  <div class="shade"></div><div class="bshade"></div>
+  <h1>scope-firewall</h1>
+  <p class="sub">Your coding agent does the task you gave it.<br><span class="acc">Not the one it decided on.</span></p>
+  <div class="foot">
+    <p>Wildfire in northern Argentina from the International Space Station, Sept. 22, 2020. NASA photo, public domain.</p>
+    <p>Claude Code, Codex, any agent, GitHub Actions</p>
+  </div>
+</section></body></html>

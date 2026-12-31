@@ -5,9 +5,11 @@ Freeze a task contract before the agent starts, then check its work against
 that contract with plain code. No model is asked whether the change is fine.
 
   scope-firewall freeze CONTRACT.toml        record the contract and base commit
-  scope-firewall check --expect HASH [--revert]
-  scope-firewall review-packet --expect HASH markdown for an independent reviewer
-  scope-firewall install-hook                run `check` before every commit
+  scope-firewall freeze --task T --allow G   same, without a file
+  scope-firewall check --expect HASH [--packet FILE] [--revert]
+  scope-firewall install claude|codex|git    block out-of-scope edits as they happen
+  scope-firewall run CONTRACT -- CMD ...     wrap any agent: freeze, run, check, revert
+  scope-firewall ci --base REF               repository policy for pull requests
 
 Exit codes: 0 pass, 1 rejected, 2 usage or setup error.
 Needs Python 3.11+ and git. No other dependencies.
@@ -28,7 +30,7 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 DEFAULT_TEST_GLOBS = [
     "**/test_*.py", "**/*_test.py", "**/*_test.go", "**/*.test.*", "**/*.spec.*",
@@ -39,8 +41,10 @@ ALWAYS_PROTECTED = [
     ".scope-firewall/**", "**/scope_firewall.py", ".github/workflows/**", ".github/actions/**",
     ".gitlab-ci.yml", ".gitlab/ci/**", ".circleci/**", ".buildkite/**", "Jenkinsfile",
     "azure-pipelines.yml", "bitbucket-pipelines.yml", ".pre-commit-config.yaml", ".husky/**",
-    "**/.gitattributes",
-]
+    "**/.gitattributes", *[]]
+# Agent hook settings: pinned at freeze, so the agent cannot switch its own guard off.
+AGENT_CONFIG = [".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".codex/config.toml"]
+ALWAYS_PROTECTED += AGENT_CONFIG
 
 # Added lines in test files that switch tests off or hide failures.
 WEAKENING = [
@@ -55,7 +59,7 @@ WEAKENING = [
 ]
 # Added lines anywhere that hide failures.
 HIDING = re.compile(r"--passWithNoTests|--no-verify|\|\|\s*(true|:|exit 0)\b|continue-on-error:\s*true")
-ASSERTION = re.compile(r"\b(assert\w*|expect|should|require\.\w+|t\.(Error|Fatal)\w*)\b")
+ASSERTION = re.compile(r"\b(assert\w*|expect|should|raises|require\.\w+|t\.(Error|Fatal)\w*)\b")
 COMMENT = re.compile(r"(#|//|/\*|^\s*\*|^\s*--\s).*$")
 
 
@@ -64,6 +68,13 @@ def is_assertion(line: str) -> bool:
 THRESHOLD = re.compile(
     r"(\b[\w.-]*?(?:threshold|coverage|minimum|min_|_min\b|fail[_-]?under|accuracy|pass_rate|score)"
     r"[\w.-]*)[\"']?\s*[:=]\s*[\"']?([0-9]+(?:\.[0-9]+)?)", re.I)
+
+# Coverage keys that only mean "threshold" inside test-runner config files.
+COVERAGE_CONFIG = re.compile(r"(^|/)(jest|vitest)\.config\.[cm]?[jt]s$|(^|/)package\.json$|(^|/)\.nycrc(\.json)?$|(^|/)\.c8rc(\.json)?$")
+COVERAGE_KEYS = re.compile(r"[\"']?\b(lines|branches|functions|statements)\b[\"']?\s*:\s*([0-9]+(?:\.[0-9]+)?)")
+# Tool caches that write a self-ignoring .gitignore ("*") into their own folder.
+KNOWN_CACHE_DIRS = {".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis", ".tox", ".nox", ".venv", "venv",
+                    "__pycache__", ".cache", ".turbo", ".next", ".parcel-cache", ".dart_tool"}
 
 # Git must not take orders from settings the agent can change.
 GIT_ENV = {
@@ -170,16 +181,33 @@ def digest_of(base: str, text: str) -> str:
 
 
 def freeze(root: Path, contract_file: Path) -> str:
-    text = contract_file.read_text()
-    Contract.load(text)
-    base = git("rev-parse", "HEAD", cwd=root).strip()
     try:
         rel = contract_file.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         rel = None
+    return freeze_text(root, contract_file.read_text(), rel)
+
+
+def contract_from_flags(task: str, allow: list[str], allow_delete: list[str], allow_tests: list[str]) -> str:
+    def toml_list(xs: list[str]) -> str:
+        return "[" + ", ".join(json.dumps(x) for x in xs) + "]"
+    return (f"task = {json.dumps(task)}\nallow = {toml_list(allow)}\n"
+            f"allow_delete = {toml_list(allow_delete)}\nallow_tests = {toml_list(allow_tests)}\n")
+
+
+def freeze_text(root: Path, text: str, rel: str | None) -> str:
+    Contract.load(text)
+    dirty = [line[3:] for line in git("status", "--porcelain", "--untracked-files=all", cwd=root).splitlines()
+             if line[3:] not in AGENT_CONFIG and line[3:] != rel]
+    if dirty:
+        raise SetupError("commit or stash your own changes before freezing, so the agent's work can be told apart "
+                         f"from yours: {', '.join(dirty[:5])}{' ...' if len(dirty) > 5 else ''}")
+    base = git("rev-parse", "HEAD", cwd=root).strip()
     digest = digest_of(base, text)
+    pinned = {p: _hash(root, [str(root / p)], filters=False)[0]
+              for p in AGENT_CONFIG if (root / p).is_file() and not (root / p).is_symlink()}
     (state_dir(root) / "lock.json").write_text(json.dumps(
-        {"base": base, "contract": text, "contract_path": rel, "hash": digest,
+        {"base": base, "contract": text, "contract_path": rel, "hash": digest, "pinned": pinned,
          "frozen_at": int(time.time())}, indent=2))
     return digest
 
@@ -188,8 +216,11 @@ def load_lock(root: Path, expect: str | None) -> tuple[dict, Contract]:
     lp = state_dir(root) / "lock.json"
     if not lp.exists():
         raise SetupError("no frozen contract: run `scope-firewall freeze CONTRACT.toml` first")
-    lock = json.loads(lp.read_text())
-    digest = digest_of(lock["base"], lock["contract"])
+    try:
+        lock = json.loads(lp.read_text())
+        digest = digest_of(lock["base"], lock["contract"])
+    except (ValueError, KeyError, TypeError):
+        raise SetupError("the lock file is damaged; freeze the task again")
     if digest != lock["hash"]:
         raise SetupError("the lock file was edited after freeze")
     if expect is not None and expect != digest:
@@ -381,7 +412,8 @@ def _unignored_by_agent(root: Path, base_t: dict, snap: Snapshot) -> list[str]:
             ok = source in base_t and (root / source).is_file() and base_t[source][1] in (
                 _hash(root, [str(root / source)], filters=False)[0], _hash(root, [source], filters=True)[0])
             trusted[source] = ok
-        if not trusted[source]:
+        if not trusted[source] and not (source.endswith("/.gitignore") and
+                                        source.rsplit("/", 2)[-2] in KNOWN_CACHE_DIRS):
             out += _walk_files(root, path, snap)
     return out
 
@@ -445,6 +477,12 @@ def evaluate_tree(root: Path, lock: dict, c: Contract, tree: str) -> tuple[list[
                 continue
             found.append(f"{ch.path}: contract file edited after freeze")
             continue
+        pinned = lock.get("pinned", {})
+        if ch.path in pinned:
+            if ch.status != "D" and git("rev-parse", f"{tree}:{ch.path}", cwd=root).strip() == pinned[ch.path]:
+                continue
+            found.append(f"{ch.path}: agent hook settings changed after freeze")
+            continue
         chs.append(ch)
     stats = {"files": len(chs), "added": 0, "deleted": 0}
     protected = ALWAYS_PROTECTED + c.protect
@@ -467,6 +505,8 @@ def evaluate_tree(root: Path, lock: dict, c: Contract, tree: str) -> tuple[list[
             found.append(f"{p}: submodule changed")
         if is_test and ch.status != "A" and not matches(p, c.allow_tests):
             found.append(f"{p}: existing test changed, the contract does not list it in allow_tests")
+        if is_test and ch.status == "D" and not c.allow_test_weakening:
+            found.append(f"{p}: test file deleted")
         removed, added = line_changes(root, base, tree, p)
         stats["added"] += len(added)
         stats["deleted"] += len(removed)
@@ -486,12 +526,14 @@ def evaluate_tree(root: Path, lock: dict, c: Contract, tree: str) -> tuple[list[
             lost = sum(map(is_assertion, removed)) - sum(map(is_assertion, added))
             if lost > 0:
                 found.append(f"{p}: {lost} assertion(s) removed")
-        before = {m.group(1).lower(): float(m.group(2)) for ln in removed for m in THRESHOLD.finditer(ln)}
-        for ln in added:
-            for m in THRESHOLD.finditer(ln):
-                key, new = m.group(1).lower(), float(m.group(2))
-                if key in before and new < before[key]:
-                    found.append(f"{p}: {m.group(1)} lowered from {before[key]:g} to {new:g}")
+        rx_list = [THRESHOLD] + ([COVERAGE_KEYS] if COVERAGE_CONFIG.search(p) else [])
+        before = {m.group(1).lower(): float(m.group(2)) for rx in rx_list for ln in removed for m in rx.finditer(ln)}
+        after = {m.group(1).lower(): float(m.group(2)) for rx in rx_list for ln in added for m in rx.finditer(ln)}
+        for key, old in before.items():
+            if key not in after and ch.status != "D":
+                found.append(f"{p}: {key} removed (was {old:g})")
+            elif key in after and after[key] < old:
+                found.append(f"{p}: {key} lowered from {old:g} to {after[key]:g}")
     if deleted_code > c.max_deleted_lines:
         found.append(f"{deleted_code} non-test lines deleted, the contract allows {c.max_deleted_lines}")
     return found, stats
@@ -518,6 +560,10 @@ def evaluate(root: Path, lock: dict, c: Contract) -> Result:
     idx = index_tree(root)
     snap = worktree_snapshot(root, lock["base"])
     found: list[str] = list(snap.findings)
+    for path, sha in lock.get("pinned", {}).items():
+        full = root / path
+        if not full.is_file() or full.is_symlink() or _hash(root, [str(full)], filters=False)[0] != sha:
+            found.append(f"{path}: agent hook settings changed or removed after freeze")
     stats: dict = {}
     commit_trees = zsplit(git("log", "-z", "--format=%T", f"{lock['base']}..HEAD", cwd=root))
     for tree in dict.fromkeys([snap.tree, idx, head_tree, *commit_trees]):
@@ -555,7 +601,7 @@ def revert(root: Path, base: str, r: Result) -> list[str]:
             lower.setdefault(bp.lower(), []).append(bp)
         for p in new:
             full = root / p
-            if p in keep or not os.path.lexists(full) or os.path.isdir(full):
+            if p in keep or p in AGENT_CONFIG or not os.path.lexists(full) or os.path.isdir(full):
                 continue
             if any(os.path.samefile(full, root / bp) for bp in lower.get(p.lower(), []) if os.path.lexists(root / bp)):
                 continue  # case-only rename on a case-insensitive disk: this is the restored base file
@@ -622,6 +668,194 @@ def review_packet(lock: dict, c: Contract, r: Result, root: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+
+# ---- agent hooks (Claude Code and Codex share this protocol)
+
+PATCH_FILE = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", re.M)
+STOP_RETRIES = 3
+
+
+def hook_paths(event: dict) -> list[tuple[str, bool]]:
+    """(path, is_delete) for every file a tool call is about to write."""
+    ti = event.get("tool_input") or {}
+    out = []
+    for key in ("file_path", "notebook_path"):
+        if isinstance(ti.get(key), str):
+            out.append((ti[key], False))
+    cmd = ti.get("command") if event.get("tool_name") == "apply_patch" else None
+    if isinstance(cmd, str):
+        for m in PATCH_FILE.finditer(cmd):
+            if m.group(2):
+                out.append((m.group(2).strip(), m.group(1) == "Delete"))
+            else:
+                out.append((m.group(3).strip(), False))
+    return out
+
+
+def pre_tool_findings(root: Path, c: Contract, lock: dict, paths: list[tuple[str, bool]], cwd: Path) -> list[str]:
+    found = []
+    for raw, is_delete in paths:
+        full = Path(raw) if Path(raw).is_absolute() else cwd / raw
+        try:
+            rel = full.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            found.append(f"{raw}: outside the repository")
+            continue
+        if rel == lock.get("contract_path"):
+            found.append(f"{rel}: the frozen contract")
+        elif matches(rel, ALWAYS_PROTECTED + c.protect) or rel.startswith(".git/"):
+            found.append(f"{rel}: protected path")
+        elif not matches(rel, c.allow):
+            found.append(f"{rel}: outside the contract")
+        elif is_delete and not matches(rel, c.allow_delete):
+            found.append(f"{rel}: file deletion not allowed by the contract")
+        elif matches(rel, c.test_globs) and full.exists() and not matches(rel, c.allow_tests) \
+                and not _untracked_new(root, lock["base"], rel):
+            found.append(f"{rel}: existing test not listed in allow_tests")
+    return found
+
+
+def _untracked_new(root: Path, base: str, rel: str) -> bool:
+    return not git("ls-tree", "--name-only", base, "--", rel, cwd=root).strip()
+
+
+def find_frozen_root(cwd: Path) -> Path | None:
+    """Innermost enclosing repository with a frozen task, walking out of nested repos and submodules."""
+    here = cwd
+    while True:
+        try:
+            root = Path(git("rev-parse", "--show-toplevel", cwd=here).strip())
+        except SetupError:
+            return None
+        if (Path(git("rev-parse", "--absolute-git-dir", cwd=root).strip()) / "scope-firewall" / "lock.json").exists():
+            return root
+        if root.parent == root:
+            return None
+        here = root.parent
+
+
+def _deny(reason: str) -> str:
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                              "permissionDecisionReason": reason}})
+
+
+def run_hook(stdin_text: str) -> tuple[str, int]:
+    """Return (stdout, exit code) for a Claude Code or Codex hook event. Never raises, never loops forever."""
+    try:
+        event = json.loads(stdin_text or "{}")
+    except json.JSONDecodeError:
+        return "", 0
+    name = event.get("hook_event_name", "")
+    is_stop = name in ("Stop", "SubagentStop")
+    root = find_frozen_root(Path(event.get("cwd") or Path.cwd()))
+    if root is None:
+        return ("{}" if is_stop else ""), 0  # no task frozen: stay out of the way
+    if name == "PreToolUse":
+        try:
+            lock, c = load_lock(root, None)
+            found = pre_tool_findings(root, c, lock, hook_paths(event), Path(event.get("cwd") or root))
+        except (SetupError, OSError, tomllib.TOMLDecodeError) as e:
+            return _deny(f"scope-firewall could not check this edit: {e}"), 0
+        if not found:
+            return "", 0
+        return _deny("scope-firewall blocked this edit. It breaks the task contract frozen before you started:\n- "
+                     + "\n- ".join(found) + "\nDo only the task. If the task truly needs this file, stop and ask "
+                     "the owner. Do not edit the contract or the checks."), 0
+    if not is_stop:
+        return "", 0
+    session = re.sub(r"[^A-Za-z0-9_-]", "", str(event.get("session_id", "x")))[:64] or "x"
+    try:
+        counter = state_dir(root) / f"stop-{session}"
+    except (SetupError, OSError):
+        counter = None
+    try:
+        lock, c = load_lock(root, None)
+        found = evaluate(root, lock, c).found
+    except (SetupError, OSError, tomllib.TOMLDecodeError) as e:
+        found = [f"the check itself failed: {e}"]
+    if not found:
+        if counter:
+            counter.unlink(missing_ok=True)
+        return "{}", 0
+    tries = 0
+    if counter:
+        try:
+            tries = int(counter.read_text()) if counter.exists() else 0
+        except (OSError, ValueError):
+            tries = STOP_RETRIES
+    elif event.get("stop_hook_active"):
+        tries = STOP_RETRIES  # cannot count; never block twice in a row on an error
+    if tries >= STOP_RETRIES:
+        if counter:
+            counter.unlink(missing_ok=True)
+        return json.dumps({"systemMessage": f"scope-firewall: {len(found)} problem(s) remain after "
+                           f"{STOP_RETRIES} tries. Run `scope-firewall check --revert` before using this work."}), 0
+    if counter:
+        try:
+            counter.write_text(str(tries + 1))
+        except OSError:
+            pass
+    return json.dumps({"decision": "block", "reason":
+                       "scope-firewall: your changes break the task contract frozen before you started. "
+                       "Undo these before you finish. Do not edit the contract, the lock or the checks; "
+                       "if the task cannot be done inside the contract, say so and stop:\n- "
+                       + "\n- ".join(found)}), 0
+
+
+def install_agent_hooks(root: Path, agent: str) -> Path:
+    command = f"{json.dumps(sys.executable)} {json.dumps(str(Path(__file__).resolve()))} hook"
+    handler = {"type": "command", "command": command, "timeout": 120}
+    if agent == "claude":
+        path = root / ".claude" / "settings.json"
+        groups = {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [handler]}],
+                  "Stop": [{"hooks": [handler]}], "SubagentStop": [{"hooks": [handler]}]}
+    elif agent == "codex":
+        path = root / ".codex" / "hooks.json"
+        groups = {"PreToolUse": [{"matcher": "apply_patch|Edit|Write", "hooks": [handler]}],
+                  "Stop": [{"hooks": [handler]}]}
+    else:
+        raise SetupError("agent must be `claude` or `codex`")
+    data = json.loads(path.read_text()) if path.exists() else {}
+    hooks = data.setdefault("hooks", {})
+    for event, new in groups.items():
+        existing = hooks.setdefault(event, [])
+        for g in existing:
+            g["hooks"] = [h for h in g.get("hooks", []) if not ("scope_firewall.py" in h.get("command", "") or
+                                                                "scope-firewall hook" in h.get("command", ""))]
+        existing[:] = [g for g in existing if g["hooks"]]
+        existing += new
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return path
+
+
+# ---- CI: a repository policy applied to every pull request
+
+DEFAULT_POLICY = """# scope-firewall policy for every pull request. It is read from the base branch,
+# so a pull request cannot loosen it.
+task = "Repository policy: no weakened tests, lowered thresholds, hidden failures or CI edits."
+allow = ["**"]
+allow_delete = ["**"]
+allow_tests = ["**"]
+max_files = 200
+max_deleted_lines = 2000
+"""
+
+
+def run_ci(root: Path, base_ref: str, policy_path: str) -> tuple[list[str], dict, str]:
+    base = git("merge-base", base_ref, "HEAD", cwd=root).strip()
+    try:
+        text = git("show", f"{base}:{policy_path}", cwd=root)
+        source = f"{policy_path} at {base[:12]}"
+    except SetupError:
+        text, source = DEFAULT_POLICY, "built-in default policy"
+    c = Contract.load(text)
+    lock = {"base": base, "contract": text, "contract_path": policy_path}
+    # The final diff only: earlier commits of a branch that merged the base back in would look like reverts.
+    found, stats = evaluate_tree(root, lock, c, git("rev-parse", "HEAD^{tree}", cwd=root).strip())
+    return found, stats, source
+
+
 HOOK_MARK = "# installed by scope-firewall"
 HOOK = f"""#!/bin/sh
 {HOOK_MARK}
@@ -633,8 +867,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scope-firewall", description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    f = sub.add_parser("freeze", help="record the contract and the base commit")
-    f.add_argument("contract", type=Path)
+    f = sub.add_parser("freeze", help="record the task contract and the base commit")
+    f.add_argument("contract", type=Path, nargs="?", help="contract TOML file (or use --task and --allow)")
+    f.add_argument("--task")
+    f.add_argument("--allow", action="append", default=[], metavar="GLOB")
+    f.add_argument("--allow-delete", action="append", default=[], metavar="GLOB")
+    f.add_argument("--allow-tests", action="append", default=[], metavar="GLOB")
     ch = sub.add_parser("check", help="check the work against the frozen contract")
     ch.add_argument("--expect", help="hash printed by freeze; fail if the contract changed")
     ch.add_argument("--revert", action="store_true", help="on rejection, save the work to a ref and reset to the base")
@@ -642,16 +880,37 @@ def main(argv: list[str] | None = None) -> int:
     ch.add_argument("--json", action="store_true")
     rp = sub.add_parser("review-packet", help="print a markdown brief for an independent reviewer")
     rp.add_argument("--expect")
-    sub.add_parser("install-hook", help="run `check` before every commit")
+    rn = sub.add_parser("run", help="freeze, run an agent command, then check, write the packet and revert on failure")
+    rn.add_argument("contract", type=Path)
+    rn.add_argument("command", nargs=argparse.REMAINDER, help="-- agent command and its arguments")
+    ins = sub.add_parser("install", help="add hooks: claude (Claude Code), codex (Codex) or git (pre-commit)")
+    ins.add_argument("agent", choices=["claude", "codex", "git"])
+    sub.add_parser("install-hook", help="same as `install git`")
+    sub.add_parser("hook", help="handle a Claude Code or Codex hook event on stdin")
+    ci = sub.add_parser("ci", help="apply the repository policy to the commits since --base (for pull requests)")
+    ci.add_argument("--base", required=True, help="base branch or commit of the pull request")
+    ci.add_argument("--policy", default=".scope-firewall/policy.toml")
     a = ap.parse_args(argv)
     try:
+        if a.cmd == "hook":
+            out, code = run_hook(sys.stdin.read())
+            if out:
+                print(out)
+            return code
         if getattr(a, "expect", None) == "":
             raise SetupError("--expect is empty: did `freeze` fail?")
         root = repo_root()
         if a.cmd == "freeze":
-            print(freeze(root, a.contract))
+            if a.contract and (a.task or a.allow):
+                raise SetupError("give a contract file or --task/--allow, not both")
+            if a.contract:
+                print(freeze(root, a.contract))
+            elif a.task and a.allow:
+                print(freeze_text(root, contract_from_flags(a.task, a.allow, a.allow_delete, a.allow_tests), None))
+            else:
+                raise SetupError("give a contract file, or --task and at least one --allow")
             return 0
-        if a.cmd == "install-hook":
+        if a.cmd in ("install-hook", "install") and getattr(a, "agent", "git") == "git":
             hook = Path(git("rev-parse", "--git-path", "hooks/pre-commit", cwd=root).strip())
             hook = hook if hook.is_absolute() else root / hook
             if hook.exists() and HOOK_MARK not in hook.read_text(errors="replace"):
@@ -661,6 +920,35 @@ def main(argv: list[str] | None = None) -> int:
             hook.chmod(0o755)
             print(f"installed {hook}")
             return 0
+        if a.cmd == "install":
+            path = install_agent_hooks(root, a.agent)
+            print(f"installed {path}. It acts only while a task is frozen: scope-firewall freeze --task ... --allow ...")
+            return 0
+        if a.cmd == "ci":
+            found, stats, source = run_ci(root, a.base, a.policy)
+            lines = [f"### scope-firewall: {'rejected' if found else 'passed'}", "", f"Policy: {source}", ""]
+            lines += [f"- {x}" for x in found] or [f"No rule broken ({stats.get('files', 0)} files, "
+                                                    f"+{stats.get('added', 0)} -{stats.get('deleted', 0)})."]
+            report = "\n".join(lines) + "\n"
+            print(report)
+            summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary:
+                with open(summary, "a") as fh:
+                    fh.write(report)
+            for x in found:
+                print(f"::error title=scope-firewall::{x}")
+            return 1 if found else 0
+        if a.cmd == "run":
+            cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+            if not cmd:
+                raise SetupError("give the agent command after --")
+            digest = freeze(root, a.contract)
+            print(f"scope-firewall: contract frozen ({digest}); running {cmd[0]}", flush=True)
+            agent_code = subprocess.run(cmd).returncode
+            packet = state_dir(root) / "review.md"
+            code = main(["check", "--expect", digest, "--packet", str(packet), "--revert"])
+            print(f"scope-firewall: agent exited {agent_code}; review packet: {packet}")
+            return code
         lock, c = load_lock(root, a.expect)
         r = evaluate(root, lock, c)
         if a.cmd == "review-packet":

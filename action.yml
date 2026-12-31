@@ -1,0 +1,27 @@
+name: scope-firewall
+description: Reject pull requests that weaken tests, lower thresholds, hide failures, edit CI or break your repository policy.
+author: Aayushya Patel
+branding:
+  icon: shield
+  color: orange
+inputs:
+  policy:
+    description: Policy file, read from the base branch so a pull request cannot loosen it.
+    default: .scope-firewall/policy.toml
+  base:
+    description: Base branch or commit. Defaults to the pull request base.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - shell: bash
+      env:
+        SF_BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+        SF_POLICY: ${{ inputs.policy }}
+      run: |
+        if [ -z "$SF_BASE" ]; then echo "::error::no base commit: run on pull_request or set the base input"; exit 2; fi
+        git fetch --no-tags --quiet origin "$SF_BASE" 2>/dev/null || true
+        python "$GITHUB_ACTION_PATH/scope_firewall.py" ci --base "$SF_BASE" --policy "$SF_POLICY"

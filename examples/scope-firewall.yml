@@ -1,0 +1,11 @@
+# Copy to .github/workflows/scope-firewall.yml
+name: scope-firewall
+on: pull_request
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ptlnextdoor/scope-firewall@v0

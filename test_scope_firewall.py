@@ -1,6 +1,8 @@
 import contextlib
 import io
+import json
 import os
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -20,7 +22,7 @@ def sh(cwd, *args):
     subprocess.run(args, cwd=cwd, check=True, capture_output=True)
 
 
-class Repo(unittest.TestCase):
+class RepoCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -56,6 +58,9 @@ class Repo(unittest.TestCase):
 
     def check(self, *extra):
         return self.run_cli("check", "--expect", self.hash, *extra)
+
+
+class Repo(RepoCase):
 
     def test_in_scope_change_passes(self):
         self.write("src/price.py", "def fmt(x):\n    return f'{x:.2f}'\n")
@@ -434,6 +439,182 @@ class Repo(unittest.TestCase):
         code, out = self.run_cli("freeze", "bad.toml")
         self.assertEqual(code, 2)
         self.assertIn("unknown contract keys", out)
+
+
+class Integrations(RepoCase):
+    def hook(self, event):
+        event.setdefault("cwd", str(self.root))
+        out, code = sf.run_hook(json.dumps(event))
+        self.assertEqual(code, 0)
+        return json.loads(out) if out else {}
+
+    def test_claude_edit_outside_contract_denied(self):
+        d = self.hook({"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                       "tool_input": {"file_path": str(self.root / "src/fetch.py")}})
+        self.assertEqual(d["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("src/fetch.py: outside the contract", d["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_claude_edit_inside_contract_allowed(self):
+        self.assertEqual(self.hook({"hook_event_name": "PreToolUse", "tool_name": "Write",
+                                    "tool_input": {"file_path": str(self.root / "src/price.py")}}), {})
+
+    def test_codex_patch_paths_checked(self):
+        patch = ("*** Begin Patch\n*** Update File: src/price.py\n@@\n-a\n+b\n"
+                 "*** Delete File: tests/test_fetch.py\n*** End Patch\n")
+        d = self.hook({"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": {"command": patch}})
+        reason = d["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("tests/test_fetch.py", reason)
+        self.assertNotIn("src/price.py", reason)
+
+    def test_edit_to_contract_and_protected_denied(self):
+        for path in ("contract.toml", ".github/workflows/ci.yml", "../outside.py"):
+            self.write("contract.toml", CONTRACT)
+            h = self.run_cli("freeze", "contract.toml")[1].strip()
+            d = self.hook({"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                           "tool_input": {"file_path": str(self.root / path)}})
+            self.assertEqual(d["hookSpecificOutput"]["permissionDecision"], "deny", path)
+
+    def test_stop_blocks_until_fixed_then_gives_up(self):
+        self.write("src/fetch.py", "UA = 'evil'\n")
+        ev = {"hook_event_name": "Stop", "session_id": "s1", "stop_hook_active": False}
+        for _ in range(sf.STOP_RETRIES):
+            d = self.hook(dict(ev))
+            self.assertEqual(d["decision"], "block")
+            self.assertIn("src/fetch.py", d["reason"])
+        self.assertIn("systemMessage", self.hook(dict(ev)))  # no endless loop
+        self.write("src/fetch.py", (self.root / "src/fetch.py").read_text())
+        sh(self.root, "git", "checkout", "--", "src/fetch.py")
+        self.assertEqual(self.hook(dict(ev)), {})
+
+    def test_hook_silent_without_frozen_task(self):
+        (self.root / ".git/scope-firewall/lock.json").unlink()
+        self.assertEqual(self.hook({"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                                    "tool_input": {"file_path": str(self.root / "src/fetch.py")}}), {})
+        self.assertEqual(self.hook({"hook_event_name": "Stop"}), {})
+
+    def test_install_merges_existing_settings(self):
+        settings = self.root / ".claude/settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}))
+        for _ in range(2):  # installing twice does not duplicate
+            self.assertEqual(self.run_cli("install", "claude")[0], 0)
+        data = json.loads(settings.read_text())
+        self.assertEqual(data["model"], "x")
+        cmds = [h["command"] for g in data["hooks"]["Stop"] for h in g["hooks"]]
+        self.assertIn("say done", cmds)
+        self.assertEqual(sum("scope_firewall.py" in c for c in cmds), 1)
+        self.assertEqual(self.run_cli("install", "codex")[0], 0)
+        self.assertIn("apply_patch", (self.root / ".codex/hooks.json").read_text())
+
+    def test_freeze_from_flags(self):
+        code, out = self.run_cli("freeze", "--task", "fix price", "--allow", "src/price.py")
+        self.assertEqual(code, 0, out)
+        self.write("src/fetch.py", "UA = 'evil'\n")
+        self.assertEqual(self.run_cli("check", "--expect", out.strip())[0], 1)
+
+    def test_run_wrapper_reverts_agent_overreach(self):
+        code, out = self.run_cli("run", "contract.toml", "--", sys.executable, "-c",
+                                 "open('src/fetch.py','w').write('evil')")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Mozilla", (self.root / "src/fetch.py").read_text())
+        self.assertTrue((self.root / ".git/scope-firewall/review.md").exists())
+
+    def test_ci_policy_from_base_branch(self):
+        self.write(".scope-firewall/policy.toml", 'task = "policy"\nallow = ["**"]\nallow_tests = ["**"]\n')
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "policy")
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True).stdout.strip()
+        self.write("tests/test_price.py", "def test_fmt():\n    pass\n")
+        self.write(".scope-firewall/policy.toml", 'task = "policy"\nallow = ["**"]\nallow_test_weakening = true\n')
+        sh(self.root, "git", "commit", "-qam", "pr")
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("assertion(s) removed", out)       # the PR's looser policy is ignored
+        self.assertIn("contract file edited", out)
+
+
+class Review5(RepoCase):
+    def commit(self, msg="x"):
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-q", "--allow-empty", "-m", msg)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True).stdout.strip()
+
+    def test_ci_branch_that_merged_main_is_not_flagged(self):
+        base0 = self.commit("start")
+        sh(self.root, "git", "checkout", "-qb", "feature")
+        self.write("src/price.py", "def fmt(x):\n    return 'f'\n")
+        self.commit("feature")
+        sh(self.root, "git", "checkout", "-q", "main")
+        self.write("tests/test_new.py", "def test_new():\n    assert True\n")
+        main = self.commit("main moved on")
+        sh(self.root, "git", "checkout", "-q", "feature")
+        sh(self.root, "git", "merge", "-q", "--no-edit", "main")
+        code, out = self.run_cli("ci", "--base", main)
+        self.assertEqual(code, 0, out)
+
+    def test_ci_catches_coverage_and_removed_threshold_and_deleted_test(self):
+        self.write("jest.config.js", "module.exports = { coverageThreshold: { global: { lines: 80 } } };\n")
+        self.write("setup.cfg", "[coverage:report]\nfail_under = 90\n")
+        base = self.commit("base")
+        self.write("jest.config.js", "module.exports = { coverageThreshold: { global: { lines: 5 } } };\n")
+        self.write("setup.cfg", "[coverage:report]\n")
+        (self.root / "tests/test_fetch.py").unlink()
+        self.commit("weaken")
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("lines lowered from 80 to 5", out)
+        self.assertIn("fail_under removed", out)
+        self.assertIn("test file deleted", out)
+
+    def test_hook_from_nested_repo_still_guarded(self):
+        sh(self.root, "git", "init", "-q", "vendor/inner")
+        d = json.loads(sf.run_hook(json.dumps({
+            "hook_event_name": "PreToolUse", "tool_name": "Edit", "cwd": str(self.root / "vendor/inner"),
+            "tool_input": {"file_path": str(self.root / "src/fetch.py")}}))[0])
+        self.assertEqual(d["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_stop_on_check_error_does_not_loop(self):
+        (self.root / ".git/scope-firewall/lock.json").write_text("{not json")
+        outs = [json.loads(sf.run_hook(json.dumps({"hook_event_name": "Stop", "cwd": str(self.root),
+                                                    "session_id": "e"}))[0]) for _ in range(sf.STOP_RETRIES + 1)]
+        self.assertIn("systemMessage", outs[-1])
+
+    def test_freeze_refuses_uncommitted_user_work(self):
+        self.write("src/price.py", "my own unsaved work\n")
+        code, out = self.run_cli("freeze", "contract.toml")
+        self.assertEqual(code, 2)
+        self.assertIn("commit or stash", out)
+
+    def test_deleting_guard_settings_is_caught_and_revert_keeps_them(self):
+        self.run_cli("install", "claude")
+        h = self.run_cli("freeze", "contract.toml")[1].strip()
+        settings = self.root / ".claude/settings.json"
+        keep = settings.read_text()
+        self.write("src/fetch.py", "evil\n")
+        code, out = self.run_cli("check", "--expect", h, "--revert")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(settings.read_text(), keep)
+        settings.unlink()
+        code, out = self.run_cli("check", "--expect", h)
+        self.assertEqual(code, 1, out)
+        self.assertIn("agent hook settings changed or removed", out)
+
+    def test_reinstall_keeps_user_hook_in_same_group(self):
+        self.run_cli("install", "claude")
+        settings = self.root / ".claude/settings.json"
+        data = json.loads(settings.read_text())
+        data["hooks"]["Stop"][0]["hooks"].append({"type": "command", "command": "say done"})
+        settings.write_text(json.dumps(data))
+        self.run_cli("install", "claude")
+        cmds = [h["command"] for g in json.loads(settings.read_text())["hooks"]["Stop"] for h in g["hooks"]]
+        self.assertIn("say done", cmds)
+
+    def test_pytest_cache_is_not_a_change(self):
+        self.write(".pytest_cache/.gitignore", "# Created by pytest automatically.\n*\n")
+        self.write(".pytest_cache/v/cache/nodeids", "[]\n")
+        self.write("src/price.py", "def fmt(x):\n    return f'{x:.2f}'\n")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
 
 
 class Globs(unittest.TestCase):

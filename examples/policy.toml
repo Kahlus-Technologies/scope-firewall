@@ -1,0 +1,9 @@
+# Copy to .scope-firewall/policy.toml on your default branch.
+# Every pull request is checked against the version on the base branch.
+task = "Repository policy: no weakened tests, lowered thresholds, hidden failures or CI edits."
+allow = ["**"]
+allow_delete = ["**"]
+allow_tests = ["**"]
+protect = ["migrations/**"]
+max_files = 200
+max_deleted_lines = 2000

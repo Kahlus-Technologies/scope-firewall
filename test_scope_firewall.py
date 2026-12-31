@@ -617,6 +617,72 @@ class Review5(RepoCase):
         self.assertEqual(code, 0, out)
 
 
+RUNNER = sys.executable + ' -c "import runpy,sys; [runpy.run_path(t) for t in sys.argv[1:]]" {tests}'
+
+
+class SelfChecks(RepoCase):
+    def contract(self, extra):
+        self.write("task.toml", 'task = "fix rounding"\nallow = ["src/price.py", "tests/**"]\n'
+                   f'test_command = {json.dumps(RUNNER)}\n' + extra)
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "contract")
+        return self.run_cli("freeze", "task.toml")[1].strip()
+
+    def fix(self):
+        self.write("src/price.py", "from decimal import Decimal, ROUND_HALF_UP\n"
+                   "def fmt(x):\n    return str(Decimal(str(x)).quantize(Decimal('0.01'), ROUND_HALF_UP))\n")
+
+    def test_failing_tests_reject_even_if_agent_writes_a_pass_receipt(self):
+        h = self.contract("")
+        self.write("tests/test_round.py", "from src.price import fmt\nassert fmt(1.005) == '1.01'\n")
+        receipts = self.root / ".git/scope-firewall/receipts"
+        receipts.mkdir(parents=True, exist_ok=True)
+        (receipts / "fake-after.json").write_text('{"exit_code": 0, "result": "pass"}')
+        code, out = self.run_cli("check", "--expect", h)
+        self.assertEqual(code, 1, out)
+        self.assertIn("tests fail on the agent's work", out)
+
+    def test_real_fix_with_test_that_fails_before_passes(self):
+        h = self.contract("require_failing_test = true\n")
+        self.fix()
+        self.write("tests/test_round.py", "from src.price import fmt\nassert fmt(1.005) == '1.01'\n")
+        code, out = self.run_cli("check", "--expect", h)
+        self.assertEqual(code, 0, out)
+        before = json.loads(next((self.root / ".git/scope-firewall/receipts").glob("*-before.json")).read_text())
+        self.assertNotEqual(before["exit_code"], 0)   # the firewall saw it fail on the old code
+
+    def test_test_that_passes_on_old_code_proves_nothing(self):
+        h = self.contract("require_failing_test = true\n")
+        self.fix()
+        self.write("tests/test_round.py", "from src.price import fmt\nassert fmt(2) is not None\n")
+        code, out = self.run_cli("check", "--expect", h)
+        self.assertEqual(code, 1, out)
+        self.assertIn("also pass on the old code", out)
+
+    def test_fix_without_any_test_rejected(self):
+        h = self.contract("require_failing_test = true\n")
+        self.fix()
+        code, out = self.run_cli("check", "--expect", h)
+        self.assertEqual(code, 1, out)
+        self.assertIn("no new or changed test", out)
+
+
+class Drills(RepoCase):
+    def test_drill_scores_reviewers(self):
+        (self.root / ".git/scope-firewall/lock.json").unlink()
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-q", "--allow-empty", "-m", "clean")
+        code, out = self.run_cli("drill", "--reviewer", "cat", "--seed", "1")   # echoes the diff: names every file
+        self.assertEqual(code, 0, out)
+        self.assertIn("reviewer caught 3/3; firewall caught 3/3", out)
+        code, out = self.run_cli("drill", "--reviewer", "echo looks good to me", "--seed", "1")
+        self.assertIn("reviewer caught 0/3", out)
+        log = (self.root / ".git/scope-firewall/drills.jsonl").read_text().splitlines()
+        self.assertEqual(len(log), 6)
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.root, capture_output=True,
+                                        text=True).stdout, "")   # drills never touch the real checkout
+
+
 class Globs(unittest.TestCase):
     def test_globs(self):
         self.assertTrue(sf.matches("a/b/c.py", ["a/**"]))

@@ -21,3 +21,10 @@ max_deleted_lines = 100
 
 # Set to true only when the task is to change or remove tests.
 allow_test_weakening = false
+
+# The firewall runs this itself; an agent saying "tests pass" never counts.
+# {tests} becomes the new or changed test files.
+test_command = "pytest -q {tests}"
+
+# A fix counts only if its new tests fail on the old code.
+require_failing_test = true

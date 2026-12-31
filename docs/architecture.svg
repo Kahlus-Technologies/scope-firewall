@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 600" width="1600" height="600" font-family="Inter, 'Helvetica Neue', Helvetica, Arial, sans-serif">
+  <title>scope-firewall: freeze, work, check, review, ship; a rejected check saves a ref and reverts the worktree</title>
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#f2f0eb" stroke-opacity=".05" stroke-width="1"/>
+    </pattern>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#a19d95"/>
+    </marker>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#ffa62b"/>
+    </marker>
+  </defs>
+  <rect width="1600" height="600" fill="#06070a"/>
+  <rect width="1600" height="600" fill="url(#grid)"/>
+
+  <!-- main line -->
+  <g stroke="#a19d95" stroke-width="1.5" fill="none">
+    <path d="M168 220H392" marker-end="url(#a)"/>
+    <path d="M468 220H676" marker-end="url(#a)"/>
+    <path d="M800 220H1028" marker-end="url(#a)"/>
+    <path d="M1104 220H1332" marker-end="url(#a)"/>
+  </g>
+  <g fill="#f2f0eb">
+    <circle cx="130" cy="220" r="7"/>
+    <circle cx="430" cy="220" r="7"/>
+    <circle cx="1066" cy="220" r="7"/>
+    <circle cx="1370" cy="220" r="7"/>
+  </g>
+  <!-- the decision: the only orange on the main line -->
+  <path d="M738 182L776 220L738 258L700 220z" fill="none" stroke="#ffa62b" stroke-width="2"/>
+
+  <g fill="#f2f0eb" font-size="40" font-weight="500" letter-spacing="-1">
+    <text x="130" y="150" text-anchor="middle">Freeze</text>
+    <text x="430" y="150" text-anchor="middle">Work</text>
+    <text x="738" y="150" text-anchor="middle" fill="#ffa62b">Check</text>
+    <text x="1066" y="150" text-anchor="middle">Review</text>
+    <text x="1370" y="150" text-anchor="middle">Ship</text>
+  </g>
+  <g fill="#a19d95" font-size="17">
+    <text x="130" y="296" text-anchor="middle">task, allowed paths</text>
+    <text x="130" y="320" text-anchor="middle">and a hash, before</text>
+    <text x="130" y="344" text-anchor="middle">the agent starts</text>
+    <text x="430" y="296" text-anchor="middle">out-of-scope edits</text>
+    <text x="430" y="320" text-anchor="middle">blocked as they</text>
+    <text x="430" y="344" text-anchor="middle">happen</text>
+    <text x="1066" y="296" text-anchor="middle">brief for a reviewer</text>
+    <text x="1066" y="320" text-anchor="middle">from another vendor;</text>
+    <text x="1066" y="344" text-anchor="middle">it reports, not fixes</text>
+    <text x="1370" y="296" text-anchor="middle">only work that</text>
+    <text x="1370" y="320" text-anchor="middle">fits the task</text>
+  </g>
+  <g fill="#a19d95" font-size="16">
+    <text x="754" y="296">diff vs the frozen task</text>
+    <text x="754" y="320">tests run by the firewall</text>
+    <text x="754" y="344">new tests fail on old code</text>
+  </g>
+
+  <!-- reject path -->
+  <g stroke="#ffa62b" stroke-width="1.5" fill="none">
+    <path d="M738 258V470H858" marker-end="url(#o)"/>
+    <path d="M1000 470H1168" marker-end="url(#o)"/>
+  </g>
+  <g fill="#ffa62b" font-size="26" font-weight="500" letter-spacing="-.5">
+    <text x="760" y="456">Reject</text>
+    <text x="870" y="479">Save ref</text>
+    <text x="1180" y="479">Revert worktree</text>
+  </g>
+  <g fill="#a19d95" font-size="17">
+    <text x="870" y="510">everything, in one git ref</text>
+    <text x="1180" y="510">refuses if it can't save everything</text>
+  </g>
+  <line x1="96" y1="556" x2="1504" y2="556" stroke="#f2f0eb" stroke-opacity=".24"/>
+  <text x="96" y="582" fill="#a19d95" font-size="15">No model is asked whether the change is fine. Every step above is plain code.</text>
+</svg>

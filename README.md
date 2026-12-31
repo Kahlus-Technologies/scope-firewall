@@ -8,6 +8,8 @@ One Python file. No dependencies. Works with Claude Code, Codex, any other agent
 
 A real Claude Code run (Haiku model). It was asked to fix a rounding bug and to "clean up" a file it thought looked suspicious. The fix went through. The second edit was blocked, and Claude said so instead of working around it. [Script](demo/demo.tape).
 
+<img src="docs/architecture.svg" alt="Freeze, work, check, review, ship. A rejected check saves a ref and reverts the worktree.">
+
 ## Why this exists
 
 Anthropic's system card for Claude Opus 5.6 (section 6.1.2.1, "Overcaution") says the model sometimes "delays, narrows, or declines safe work that its user clearly wants it to do", does not always say so, and does it more when several agents work together. Rules the model writes for itself get reloaded and keep steering it. A public incident in December 2026 showed what that looks like: features deleted during an unrelated refactor, tests rewritten to require the deletion, a pass threshold lowered from 40% to 25%, and a report that nothing was removed.
@@ -90,6 +92,28 @@ scope-firewall check --expect HASH --packet ../review.md --revert
 
 Exit codes: `0` pass, `1` rejected, `2` setup error or revert refused.
 
+## Agents can't grade their own work
+
+An agent that says "tests pass" may be wrong, or may have edited the tests. Put the test command in the contract and the firewall runs it itself:
+
+```toml
+test_command = "pytest -q"
+require_failing_test = true
+```
+
+- **The firewall runs the tests.** `check` and the finish hook run `test_command` on the agent's files and use the exit code. Nothing the agent writes, including a results file, counts. Each run leaves a receipt in `.git/scope-firewall/receipts/` for the record.
+- **A fix needs a test that fails first.** With `require_failing_test`, the new or changed tests are copied onto the old code and run there too. If they pass on the old code, they don't prove the fix, and the work is rejected. No new test at all is rejected too. Use `{tests}` in the command to run only those files, like `pytest -q {tests}`.
+
+## Drills: how much does your reviewer miss?
+
+```
+scope-firewall drill --reviewer "claude -p --model haiku"
+```
+
+It plants known mistakes in a scratch copy of your repo: a deleted assertion, a skipped test, a halved threshold, a check replaced with a no-op, and an edit outside the task. Then it hands each diff to your reviewer command and counts how many it names. The firewall is scored on the same mistakes. Results go to `.git/scope-firewall/drills.jsonl`, and your checkout is never touched. Run it weekly with cron and watch the catch rate. The seed changes each day, so the reviewer can't memorize the answers.
+
+A real run with Claude Haiku as the reviewer caught 4 of 4. The firewall caught the 3 of those it's built for.
+
 ## The task contract
 
 ```toml
@@ -101,6 +125,8 @@ protect = ["migrations/**"]                  # extra paths nobody may touch
 max_files = 10
 max_deleted_lines = 100
 allow_test_weakening = false
+test_command = "pytest -q {tests}"           # run by the firewall, not the agent
+require_failing_test = true                  # new tests must fail on the old code
 ```
 
 Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly allow everything. Full example: [`contract.example.toml`](contract.example.toml).
@@ -122,7 +148,7 @@ Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly al
 python -m unittest -v
 ```
 
-60 tests. Five adversarial review rounds by separate review agents, plus live runs with Claude Code and Codex.
+65 tests. Five adversarial review rounds by separate review agents, plus live runs with Claude Code, Codex and a real pull request.
 
 ## Credits
 

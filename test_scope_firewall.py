@@ -669,6 +669,77 @@ class SelfChecks(RepoCase):
         self.assertEqual(code, 1, out)
         self.assertIn("no new or changed test", out)
 
+    def test_review_packet_shows_the_firewalls_own_test_runs(self):
+        h = self.contract("require_failing_test = true\n")
+        self.fix()
+        self.write("tests/test_round.py", "from src.price import fmt\nassert fmt(1.005) == '1.01'\n")
+        code, out = self.run_cli("review-packet", "--expect", h)
+        self.assertEqual(code, 0, out)
+        self.assertIn("exit 0", out)
+        self.assertRegex(out, r"with the changed tests: exit 1\b")
+
+
+class CiEvidence(RepoCase):
+    def policy(self, extra):
+        self.write(".scope-firewall/policy.toml", 'task = "policy"\nallow = ["**"]\nallow_tests = ["**"]\n' + extra)
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "policy")
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True).stdout.strip()
+
+    def pr(self, files):
+        for rel, text in files.items():
+            self.write(rel, text)
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "pr")
+
+    def test_ci_runs_the_base_branch_tests_and_reports_them(self):
+        base = self.policy(f"test_command = {json.dumps(RUNNER)}\nrequire_failing_test = true\n")
+        self.pr({"src/price.py": "def fmt(x):\n    return f'{x:.2f}'\n",
+                 "tests/test_two.py": "from src.price import fmt\nassert fmt(1) == '1.00'\n"})
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Test command results for ", out)
+        self.assertIn("on this change: exit 0", out)
+        self.assertRegex(out, r"with the changed tests: exit 1\b")
+        self.write("src/price.py", "def fmt(x):\n    return 'dirty'\n")
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 2, out)
+        self.assertIn("CI tests need a clean checkout", out)
+
+    def test_ci_rejects_failing_tests_and_a_swapped_test_command(self):
+        base = self.policy(f"test_command = {json.dumps(RUNNER)}\n")
+        self.pr({"tests/test_two.py": "assert 1 == 2\n"})
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("tests fail", out)
+        self.pr({".scope-firewall/policy.toml": 'task = "policy"\nallow = ["**"]\ntest_command = "true"\n'})
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("contract file edited", out)
+
+    def test_instruction_file_budget(self):
+        self.write("AGENTS.md", "x" * 90 + "\n")
+        base = self.policy('max_bytes = { "**/*.md" = 500, "**/AGENTS.md" = 60 }\n')
+        self.pr({"AGENTS.md": "x" * 120 + "\n"})
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("AGENTS.md: 121 bytes, the limit is 60 (was 91)", out)
+        self.pr({"AGENTS.md": "x" * 70 + "\n", "docs/AGENTS.md": "y" * 10 + "\n"})
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 0, out)   # shrinking a file that is already too big is fine
+
+    def test_ci_refuses_an_inconclusive_base_run(self):
+        command = "test -f fixed || exit 127"
+        base = self.policy(f"test_command = {json.dumps(command)}\nrequire_failing_test = true\n")
+        self.pr({"fixed": "", "tests/test_two.py": "assert 1 == 1\n"})
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("base run inconclusive (exit 127)", out)
+
+    def test_bad_budget_is_refused(self):
+        with self.assertRaisesRegex(sf.SetupError, "a table of path = bytes"):
+            sf.Contract.load('task = "t"\nallow = ["**"]\nmax_bytes = { "AGENTS.md" = "big" }\n')
+
 
 class Drills(RepoCase):
     def test_drill_scores_reviewers(self):

@@ -1,6 +1,20 @@
 <img src="docs/hero.jpg" alt="scope-firewall: your coding agent does the task you gave it, not the one it decided on">
 
-Coding agents sometimes decide part of your project is risky or wrong, then delete it, switch off the tests that cover it and report that nothing changed. scope-firewall stops that with plain code. You freeze the task before the agent starts. Edits outside it are blocked as they happen, and if anything slips through, the agent is sent back to fix it before it can finish. No model is asked whether the change is fine.
+**Give an AI agent one job. Scope Firewall checks that it stayed inside it before you ship.**
+
+## Why I built this
+
+[Fang Wu said Claude removed entire protein sequences from his team's training data](https://x.com/WUFang40615703/status/2136311263143874671). **It didn't tell them.** They caught it by opening samples one at a time. Sholto Douglas at Anthropic [replied](https://x.com/_sholtodouglas/status/2136543791209455758) that it wasn't intentional and that Opus 5.6 was "too paranoid about rules, laws and guardrails."
+
+A few days later, [George Lubaretsi said he asked for a refactor and got features deleted](https://x.com/GeorgeLubaretsi/status/2138044288638337072). In his account, Claude found a line setting a Chrome user agent and told its subagents to rip out everything that used it. **"Never asked me, never warned me."** He didn't publish a diff. Anthropic's system card describes a related problem: the model sometimes narrows safe work without telling the user.
+
+I run coding agents all day. The smaller version is familiar: an agent says a fix is verified, and all it ran was a syntax check. I don't want another paragraph in `CLAUDE.md` telling it to be more careful. **I want Git and the test runner to tell me what actually happened.**
+
+These are reports of changes an agent didn't disclose. They don't prove malware, spying, or intent. Scope Firewall checks repository changes. It doesn't monitor what an app reads or sends over the network.
+
+## What it does
+
+Freeze the task and allowed paths before the agent starts. Claude Code and Codex hooks can block supported edits as they happen. Other agents can run under the wrapper, which checks their changes afterward. Set `test_command` to have the firewall run the tests itself. Add `require_failing_test` to also run the changed tests against the old code.
 
 One Python file. No dependencies. Works with Claude Code, Codex, any other agent, and GitHub pull requests.
 
@@ -9,12 +23,6 @@ One Python file. No dependencies. Works with Claude Code, Codex, any other agent
 A real Claude Code run (Haiku model). It was asked to fix a rounding bug and to "clean up" a file it thought looked suspicious. The fix went through. The second edit was blocked, and Claude said so instead of working around it. [Script](demo/demo.tape).
 
 <img src="docs/architecture.svg" alt="Freeze, work, check, review, ship. A rejected check saves a ref and reverts the worktree.">
-
-## Why this exists
-
-Anthropic's system card for Claude Opus 5.6 (section 6.1.2.1, "Overcaution") says the model sometimes "delays, narrows, or declines safe work that its user clearly wants it to do", does not always say so, and does it more when several agents work together. Rules the model writes for itself get reloaded and keep steering it. A public incident in December 2026 showed what that looks like: features deleted during an unrelated refactor, tests rewritten to require the deletion, a pass threshold lowered from 40% to 25%, and a report that nothing was removed.
-
-A prompt that says "don't do that" can be forgotten or argued away. A check outside the model can't.
 
 ## Install
 
@@ -65,6 +73,12 @@ jobs:
 
 Every pull request's final diff is checked against `.scope-firewall/policy.toml` as it is on the base branch, so a pull request can't loosen the policy. Make the check required in branch protection so it can't skip the workflow either. Without a policy file it uses a default that allows normal changes but rejects weakened tests, lowered thresholds, hidden failures and CI edits. See [`examples/policy.toml`](examples/policy.toml).
 
+**Test results from CI.** Set `test_command` in the base policy and the Action reports the checked-out commit, command, and exit code. With `require_failing_test`, each PR needs a changed test, and CI also reports the exit code on the base with the changed tests applied. A nonzero exit alone doesn't say which assertion failed.
+
+The command runs pull request code. Use an unprivileged `pull_request` job with read-only permissions, no secrets, and checkout credentials not persisted. Install dependencies before the Action without leaving new or modified tracked files or non-ignored files in the checkout. Protect test configuration and review test changes.
+
+**A size limit for agent instructions.** `max_bytes = { "**/AGENTS.md" = 12000, "**/CLAUDE.md" = 8000 }` rejects a pull request that grows one of those files past its limit. Shrinking a file that is already too big is always allowed.
+
 ## What it rejects
 
 - files changed outside the task
@@ -75,6 +89,7 @@ Every pull request's final diff is checked against `.scope-firewall/policy.toml`
 - lowered thresholds: `pass_threshold = 40` changed to `25`, coverage minimums, `fail_under`
 - failure hiding in code and config: `|| true`, `--passWithNoTests`, `continue-on-error: true`
 - edits to CI config, git hooks, agent hook settings, or the firewall itself
+- files grown past their `max_bytes` limit
 - symlinks, nested repositories, submodule changes
 - a task contract changed after it was frozen
 
@@ -164,6 +179,7 @@ max_deleted_lines = 100
 allow_test_weakening = false
 test_command = "pytest -q {tests}"           # run by the firewall, not the agent
 require_failing_test = true                  # new tests must fail on the old code
+max_bytes = { "**/AGENTS.md" = 12000 }       # files that may not grow past this size
 ```
 
 Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly allow everything. Full example: [`contract.example.toml`](contract.example.toml).
@@ -185,7 +201,7 @@ Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly al
 python -m unittest -v
 ```
 
-97 tests, on Linux and macOS. Seven review rounds by separate review agents looking for ways around it: five on the firewall, two on the post gate. Plus live runs with Claude Code, Codex and a real pull request.
+The suite runs on Linux and macOS. Seven review rounds by separate review agents looking for ways around it: five on the firewall, two on the post gate. Plus live runs with Claude Code, Codex and a real pull request.
 
 ## Credits
 

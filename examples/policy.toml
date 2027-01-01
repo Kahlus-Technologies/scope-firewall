@@ -7,3 +7,6 @@ allow_tests = ["**"]
 protect = ["migrations/**"]
 max_files = 200
 max_deleted_lines = 2000
+max_bytes = { "**/AGENTS.md" = 12000, "**/CLAUDE.md" = 8000 }   # keep agent instructions small
+# test_command = "pytest -q"    # run by the Action; the result goes in the check summary
+# require_failing_test = true   # new tests must fail on the base code (every PR then needs a test)

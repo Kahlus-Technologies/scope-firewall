@@ -1,5 +1,7 @@
 <img src="docs/hero.jpg" alt="scope-firewall: your coding agent does the task you gave it, not the one it decided on">
 
+**Give an AI agent one job. Scope Firewall checks that it stayed inside it before you ship.**
+
 ## Why I built this
 
 [Fang Wu said Claude removed entire protein sequences from his team's training data](https://x.com/WUFang40615703/status/2136311263143874671). **It didn't tell them.** They caught it by opening samples one at a time. Sholto Douglas at Anthropic [replied](https://x.com/_sholtodouglas/status/2136543791209455758) that it wasn't intentional and that Opus 5.6 was "too paranoid about rules, laws and guardrails."
@@ -7,6 +9,8 @@
 A few days later, [George Lubaretsi said he asked for a refactor and got features deleted](https://x.com/GeorgeLubaretsi/status/2138044288638337072). In his account, Claude found a line setting a Chrome user agent and told its subagents to rip out everything that used it. **"Never asked me, never warned me."** He didn't publish a diff. Anthropic's system card describes a related problem: the model sometimes narrows safe work without telling the user.
 
 I run coding agents all day. The smaller version is familiar: an agent says a fix is verified, and all it ran was a syntax check. I don't want another paragraph in `CLAUDE.md` telling it to be more careful. **I want Git and the test runner to tell me what actually happened.**
+
+These are reports of changes an agent didn't disclose. They don't prove malware, spying, or intent. Scope Firewall checks repository changes. It doesn't monitor what an app reads or sends over the network.
 
 ## What it does
 

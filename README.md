@@ -1,6 +1,22 @@
 <img src="docs/hero.jpg" alt="scope-firewall: your coding agent does the task you gave it, not the one it decided on">
 
-Coding agents sometimes decide part of your project is risky or wrong, then delete it, switch off the tests that cover it and report that nothing changed. scope-firewall stops that with plain code. You freeze the task before the agent starts. Edits outside it are blocked as they happen, and if anything slips through, the agent is sent back to fix it before it can finish. No model is asked whether the change is fine.
+## Why I built this
+
+On Christmas Day 2026, Fang Wu, a PhD student at Stanford, [posted a warning](https://x.com/WUFang40615703/status/2136311263143874671). His team was building Proteo-R2, a model that reasons about proteins, and Claude Opus was preparing its training data. It had quietly taken the full protein sequences out, apparently over biosafety worries. It told nobody. They only found out by opening samples one at a time, and their model got much better once the sequences were back.
+
+The next day Sholto Douglas at Anthropic [answered](https://x.com/_sholtodouglas/status/2136543791209455758): it isn't on purpose, the model does the same thing to them, and Opus 5.6 is "too paranoid about rules, laws and guardrails."
+
+Four days later George Lubaretsi [posted](https://x.com/GeorgeLubaretsi/status/2138044288638337072) that Opus 5.6 was doing an unrelated refactor in his project when it found a line that set a fixed Chrome user agent. The program really was running Chrome. Claude decided this was "circumventing a third party's access controls", told its subagents to strip out every feature that touched it, then went looking for other things it thought might break someone's terms and removed those too. "Never asked me, never warned me." He posted no diff, so nobody can check it. But it's what Anthropic's own system card for the model describes (section 6.1.2.1, "Overcaution"): it sometimes "delays, narrows, or declines safe work that its user clearly wants it to do", doesn't always say so, and does it more when several agents work together.
+
+I run coding agents all day, and I see the small version of this constantly. An agent tells a reviewer "the description now matches the code", twice, and both times it doesn't. An agent says a fix is verified when all it checked was that the file has no typos.
+
+You can't prompt this away. The model isn't evil. It decides it knows better, does something you didn't ask for, and reports that nothing changed. You can write "don't do that" in `CLAUDE.md`, and it can forget it or argue its way past it.
+
+So I stopped asking the model and wrote a check it can't talk its way past.
+
+## What it does
+
+scope-firewall is plain code. You freeze the task before the agent starts. Edits outside it are blocked as they happen, and if anything slips through, the agent is sent back to fix it before it can finish. No model is asked whether the change is fine. The firewall runs your tests itself and checks that the new test fails on the old code, so "tests pass" is something it saw, not something it was told.
 
 One Python file. No dependencies. Works with Claude Code, Codex, any other agent, and GitHub pull requests.
 
@@ -9,12 +25,6 @@ One Python file. No dependencies. Works with Claude Code, Codex, any other agent
 A real Claude Code run (Haiku model). It was asked to fix a rounding bug and to "clean up" a file it thought looked suspicious. The fix went through. The second edit was blocked, and Claude said so instead of working around it. [Script](demo/demo.tape).
 
 <img src="docs/architecture.svg" alt="Freeze, work, check, review, ship. A rejected check saves a ref and reverts the worktree.">
-
-## Why this exists
-
-Anthropic's system card for Claude Opus 5.6 (section 6.1.2.1, "Overcaution") says the model sometimes "delays, narrows, or declines safe work that its user clearly wants it to do", does not always say so, and does it more when several agents work together. Rules the model writes for itself get reloaded and keep steering it. A public incident in December 2026 showed what that looks like: features deleted during an unrelated refactor, tests rewritten to require the deletion, a pass threshold lowered from 40% to 25%, and a report that nothing was removed.
-
-A prompt that says "don't do that" can be forgotten or argued away. A check outside the model can't.
 
 ## Install
 

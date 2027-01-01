@@ -676,7 +676,7 @@ class SelfChecks(RepoCase):
         code, out = self.run_cli("review-packet", "--expect", h)
         self.assertEqual(code, 0, out)
         self.assertIn("exit 0", out)
-        self.assertIn("fail without this change", out)
+        self.assertRegex(out, r"with the changed tests: exit 1\b")
 
 
 class CiEvidence(RepoCase):
@@ -698,9 +698,13 @@ class CiEvidence(RepoCase):
                  "tests/test_two.py": "from src.price import fmt\nassert fmt(1) == '1.00'\n"})
         code, out = self.run_cli("ci", "--base", base)
         self.assertEqual(code, 0, out)
-        self.assertIn("not reported by the author", out)
+        self.assertIn("Test command results for ", out)
         self.assertIn("on this change: exit 0", out)
-        self.assertIn("fail without this change", out)
+        self.assertRegex(out, r"with the changed tests: exit 1\b")
+        self.write("src/price.py", "def fmt(x):\n    return 'dirty'\n")
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 2, out)
+        self.assertIn("CI tests need a clean checkout", out)
 
     def test_ci_rejects_failing_tests_and_a_swapped_test_command(self):
         base = self.policy(f"test_command = {json.dumps(RUNNER)}\n")
@@ -715,7 +719,7 @@ class CiEvidence(RepoCase):
 
     def test_instruction_file_budget(self):
         self.write("AGENTS.md", "x" * 90 + "\n")
-        base = self.policy('max_bytes = { "**/AGENTS.md" = 60 }\n')
+        base = self.policy('max_bytes = { "**/*.md" = 500, "**/AGENTS.md" = 60 }\n')
         self.pr({"AGENTS.md": "x" * 120 + "\n"})
         code, out = self.run_cli("ci", "--base", base)
         self.assertEqual(code, 1, out)
@@ -723,6 +727,14 @@ class CiEvidence(RepoCase):
         self.pr({"AGENTS.md": "x" * 70 + "\n", "docs/AGENTS.md": "y" * 10 + "\n"})
         code, out = self.run_cli("ci", "--base", base)
         self.assertEqual(code, 0, out)   # shrinking a file that is already too big is fine
+
+    def test_ci_refuses_an_inconclusive_base_run(self):
+        command = "test -f fixed || exit 127"
+        base = self.policy(f"test_command = {json.dumps(command)}\nrequire_failing_test = true\n")
+        self.pr({"fixed": "", "tests/test_two.py": "assert 1 == 1\n"})
+        code, out = self.run_cli("ci", "--base", base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("base run inconclusive (exit 127)", out)
 
     def test_bad_budget_is_refused(self):
         with self.assertRaisesRegex(sf.SetupError, "a table of path = bytes"):

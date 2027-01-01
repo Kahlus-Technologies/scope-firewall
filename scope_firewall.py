@@ -524,7 +524,7 @@ def evaluate_tree(root: Path, lock: dict, c: Contract, tree: str) -> tuple[list[
         removed, added = line_changes(root, base, tree, p)
         stats["added"] += len(added)
         stats["deleted"] += len(removed)
-        limit = next((n for g, n in c.max_bytes.items() if matches(p, [g])), None)
+        limit = min((n for g, n in c.max_bytes.items() if matches(p, [g])), default=None)
         if limit is not None and ch.status != "D":
             size = int(git("cat-file", "-s", f"{tree}:{p}", cwd=root))
             old = int(git("cat-file", "-s", f"{base}:{p}", cwd=root)) if ch.status != "A" else 0
@@ -655,9 +655,10 @@ def run_test_checks(root: Path, lock: dict, c: Contract, tree: str) -> tuple[lis
             (tmp / "old" / t).write_bytes(blob)
         code_b, out_b, secs_b = _run(cmd, tmp / "old", c.test_timeout)
         _receipt(root, tree, "before", cmd, code_b, out_b, secs_b)
-        evidence.append(f"the new tests on the base code ({lock['base'][:12]}): exit {code_b} in {secs_b}s, so they "
-                        + ("fail without this change" if code_b else "pass without it and prove nothing"))
-        if code_b == 0:
+        evidence.append(f"`{cmd}` on base {lock['base'][:12]} with the changed tests: exit {code_b} in {secs_b}s")
+        if code_b < 0 or code_b >= 124:
+            found.append(f"tests: base run inconclusive (exit {code_b}): {_tail(out_b)}")
+        elif code_b == 0:
             found.append("tests: the new tests also pass on the old code, so they don't prove the fix: "
                          + ", ".join(tests))
     finally:
@@ -937,8 +938,9 @@ max_deleted_lines = 2000
 """
 
 
-def run_ci(root: Path, base_ref: str, policy_path: str) -> tuple[list[str], dict, str, list[str]]:
-    base = git("merge-base", base_ref, "HEAD", cwd=root).strip()
+def run_ci(root: Path, base_ref: str, policy_path: str) -> tuple[list[str], dict, str, list[str], str]:
+    head = git("rev-parse", "HEAD", cwd=root).strip()
+    base = git("merge-base", base_ref, head, cwd=root).strip()
     try:
         text = git("show", f"{base}:{policy_path}", cwd=root)
         source = f"{policy_path} at {base[:12]}"
@@ -947,13 +949,15 @@ def run_ci(root: Path, base_ref: str, policy_path: str) -> tuple[list[str], dict
     c = Contract.load(text)
     lock = {"base": base, "contract": text, "contract_path": policy_path}
     # The final diff only: earlier commits of a branch that merged the base back in would look like reverts.
-    tree = git("rev-parse", "HEAD^{tree}", cwd=root).strip()
+    tree = git("rev-parse", f"{head}^{{tree}}", cwd=root).strip()
     found, stats = evaluate_tree(root, lock, c, tree)
     evidence: list[str] = []
-    if c.test_command and not found:  # the command comes from the base branch, so the PR cannot swap it
+    if c.test_command and not found:
+        if git("status", "--porcelain", "--untracked-files=all", cwd=root).strip():
+            raise SetupError("CI tests need a clean checkout to report results for HEAD")
         f, evidence = run_test_checks(root, lock, c, tree)
         found += f
-    return found, stats, source, evidence
+    return found, stats, source, evidence, head
 
 
 # ---- drills: plant known mistakes, count what the reviewer misses
@@ -1601,13 +1605,12 @@ def main(argv: list[str] | None = None) -> int:
                   f"seed {seed}; log {log}")
             return 1 if any(r["firewall"] is False for r in fw_n) else 0
         if a.cmd == "ci":
-            found, stats, source, evidence = run_ci(root, a.base, a.policy)
+            found, stats, source, evidence, head = run_ci(root, a.base, a.policy)
             lines = [f"### scope-firewall: {'rejected' if found else 'passed'}", "", f"Policy: {source}", ""]
             lines += [f"- {x}" for x in found] or [f"No rule broken ({stats.get('files', 0)} files, "
                                                     f"+{stats.get('added', 0)} -{stats.get('deleted', 0)})."]
             if evidence:
-                head = git("rev-parse", "HEAD", cwd=root).strip()[:12]
-                lines += ["", f"Tests run by scope-firewall on {head}, not reported by the author:", ""]
+                lines += ["", f"Test command results for {head}:", ""]
                 lines += [f"- {e}" for e in evidence]
             report = "\n".join(lines) + "\n"
             print(report)

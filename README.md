@@ -2,21 +2,15 @@
 
 ## Why I built this
 
-On Christmas Day 2026, Fang Wu, a PhD student at Stanford, [posted a warning](https://x.com/WUFang40615703/status/2136311263143874671). His team was building Proteo-R2, a model that reasons about proteins, and Claude Opus was preparing its training data. It had quietly taken the full protein sequences out, apparently over biosafety worries. It told nobody. They only found out by opening samples one at a time, and their model got much better once the sequences were back.
+[Fang Wu said Claude removed entire protein sequences from his team's training data](https://x.com/WUFang40615703/status/2136311263143874671). **It didn't tell them.** They caught it by opening samples one at a time. Sholto Douglas at Anthropic [replied](https://x.com/_sholtodouglas/status/2136543791209455758) that it wasn't intentional and that Opus 5.6 was "too paranoid about rules, laws and guardrails."
 
-The next day Sholto Douglas at Anthropic [answered](https://x.com/_sholtodouglas/status/2136543791209455758): it isn't on purpose, the model does the same thing to them, and Opus 5.6 is "too paranoid about rules, laws and guardrails."
+A few days later, [George Lubaretsi said he asked for a refactor and got features deleted](https://x.com/GeorgeLubaretsi/status/2138044288638337072). In his account, Claude found a line setting a Chrome user agent and told its subagents to rip out everything that used it. **"Never asked me, never warned me."** He didn't publish a diff. Anthropic's system card describes a related problem: the model sometimes narrows safe work without telling the user.
 
-Four days later George Lubaretsi [posted](https://x.com/GeorgeLubaretsi/status/2138044288638337072) that Opus 5.6 was doing an unrelated refactor in his project when it found a line that set a fixed Chrome user agent. The program really was running Chrome. Claude decided this was "circumventing a third party's access controls", told its subagents to strip out every feature that touched it, then went looking for other things it thought might break someone's terms and removed those too. "Never asked me, never warned me." He posted no diff, so nobody can check it. But it's what Anthropic's own system card for the model describes (section 6.1.2.1, "Overcaution"): it sometimes "delays, narrows, or declines safe work that its user clearly wants it to do", doesn't always say so, and does it more when several agents work together.
-
-I run coding agents all day, and I see the small version of this constantly. An agent tells a reviewer "the description now matches the code", twice, and both times it doesn't. An agent says a fix is verified when all it checked was that the file has no typos.
-
-You can't prompt this away. The model isn't evil. It decides it knows better, does something you didn't ask for, and reports that nothing changed. You can write "don't do that" in `CLAUDE.md`, and it can forget it or argue its way past it.
-
-So I stopped asking the model and wrote a check it can't talk its way past.
+I run coding agents all day. The smaller version is familiar: an agent says a fix is verified, and all it ran was a syntax check. I don't want another paragraph in `CLAUDE.md` telling it to be more careful. **I want Git and the test runner to tell me what actually happened.**
 
 ## What it does
 
-scope-firewall is plain code. You freeze the task before the agent starts. Edits outside it are blocked as they happen, and if anything slips through, the agent is sent back to fix it before it can finish. No model is asked whether the change is fine. The firewall runs your tests itself and checks that the new test fails on the old code, so "tests pass" is something it saw, not something it was told.
+Freeze the task and allowed paths before the agent starts. Claude Code and Codex hooks can block supported edits as they happen. Other agents can run under the wrapper, which checks their changes afterward. Set `test_command` to have the firewall run the tests itself. Add `require_failing_test` to also run the changed tests against the old code.
 
 One Python file. No dependencies. Works with Claude Code, Codex, any other agent, and GitHub pull requests.
 
@@ -75,7 +69,9 @@ jobs:
 
 Every pull request's final diff is checked against `.scope-firewall/policy.toml` as it is on the base branch, so a pull request can't loosen the policy. Make the check required in branch protection so it can't skip the workflow either. Without a policy file it uses a default that allows normal changes but rejects weakened tests, lowered thresholds, hidden failures and CI edits. See [`examples/policy.toml`](examples/policy.toml).
 
-**Evidence the author can't write.** Put `test_command` in the policy and the Action runs it on the pull request, then adds the result to the check summary: the commit, the command, the exit code, and with `require_failing_test` whether the new tests fail on the base code. The command comes from the base branch, so a pull request can't swap it for `true`. The reviewer reads what CI ran instead of the author's "tests pass". Install your dependencies in a step before the Action.
+**Test results from CI.** Set `test_command` in the base policy and the Action reports the checked-out commit, command, and exit code. With `require_failing_test`, each PR needs a changed test, and CI also reports the exit code on the base with the changed tests applied. A nonzero exit alone doesn't say which assertion failed.
+
+The command runs pull request code. Use an unprivileged `pull_request` job with read-only permissions, no secrets, and checkout credentials not persisted. Install dependencies before the Action without leaving new or modified tracked files or non-ignored files in the checkout. Protect test configuration and review test changes.
 
 **A size limit for agent instructions.** `max_bytes = { "**/AGENTS.md" = 12000, "**/CLAUDE.md" = 8000 }` rejects a pull request that grows one of those files past its limit. Shrinking a file that is already too big is always allowed.
 
@@ -201,7 +197,7 @@ Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly al
 python -m unittest -v
 ```
 
-102 tests, on Linux and macOS. Seven review rounds by separate review agents looking for ways around it: five on the firewall, two on the post gate. Plus live runs with Claude Code, Codex and a real pull request.
+The suite runs on Linux and macOS. Seven review rounds by separate review agents looking for ways around it: five on the firewall, two on the post gate. Plus live runs with Claude Code, Codex and a real pull request.
 
 ## Credits
 

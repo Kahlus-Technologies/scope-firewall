@@ -65,6 +65,10 @@ jobs:
 
 Every pull request's final diff is checked against `.scope-firewall/policy.toml` as it is on the base branch, so a pull request can't loosen the policy. Make the check required in branch protection so it can't skip the workflow either. Without a policy file it uses a default that allows normal changes but rejects weakened tests, lowered thresholds, hidden failures and CI edits. See [`examples/policy.toml`](examples/policy.toml).
 
+**Evidence the author can't write.** Put `test_command` in the policy and the Action runs it on the pull request, then adds the result to the check summary: the commit, the command, the exit code, and with `require_failing_test` whether the new tests fail on the base code. The command comes from the base branch, so a pull request can't swap it for `true`. The reviewer reads what CI ran instead of the author's "tests pass". Install your dependencies in a step before the Action.
+
+**A size limit for agent instructions.** `max_bytes = { "**/AGENTS.md" = 12000, "**/CLAUDE.md" = 8000 }` rejects a pull request that grows one of those files past its limit. Shrinking a file that is already too big is always allowed.
+
 ## What it rejects
 
 - files changed outside the task
@@ -75,6 +79,7 @@ Every pull request's final diff is checked against `.scope-firewall/policy.toml`
 - lowered thresholds: `pass_threshold = 40` changed to `25`, coverage minimums, `fail_under`
 - failure hiding in code and config: `|| true`, `--passWithNoTests`, `continue-on-error: true`
 - edits to CI config, git hooks, agent hook settings, or the firewall itself
+- files grown past their `max_bytes` limit
 - symlinks, nested repositories, submodule changes
 - a task contract changed after it was frozen
 
@@ -164,6 +169,7 @@ max_deleted_lines = 100
 allow_test_weakening = false
 test_command = "pytest -q {tests}"           # run by the firewall, not the agent
 require_failing_test = true                  # new tests must fail on the old code
+max_bytes = { "**/AGENTS.md" = 12000 }       # files that may not grow past this size
 ```
 
 Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly allow everything. Full example: [`contract.example.toml`](contract.example.toml).
@@ -185,7 +191,7 @@ Unknown keys and wrong types are refused at `freeze`, so a typo can't quietly al
 python -m unittest -v
 ```
 
-97 tests, on Linux and macOS. Seven review rounds by separate review agents looking for ways around it: five on the firewall, two on the post gate. Plus live runs with Claude Code, Codex and a real pull request.
+102 tests, on Linux and macOS. Seven review rounds by separate review agents looking for ways around it: five on the firewall, two on the post gate. Plus live runs with Claude Code, Codex and a real pull request.
 
 ## Credits
 

@@ -150,6 +150,7 @@ class Contract:
     test_command: str = ""            # run by the firewall itself; the agent's word never counts
     test_timeout: int = 900
     require_failing_test: bool = False  # a fix counts only if its new tests fail on the old code
+    max_bytes: dict[str, int] = field(default_factory=dict)  # glob -> size limit, e.g. {"AGENTS.md" = 12000}
 
     @classmethod
     def load(cls, text: str) -> "Contract":
@@ -163,9 +164,12 @@ class Contract:
             ok = {"str": isinstance(value, str),
                   "list[str]": isinstance(value, list) and all(isinstance(v, str) and v for v in value),
                   "int": isinstance(value, int) and not isinstance(value, bool) and value >= 0,
-                  "bool": isinstance(value, bool)}[want]
+                  "bool": isinstance(value, bool),
+                  "dict[str, int]": isinstance(value, dict) and all(
+                      k and isinstance(v, int) and not isinstance(v, bool) and v >= 0 for k, v in value.items())}[want]
             if not ok:
-                raise SetupError(f"contract key `{key}` must be {want.replace('list[str]', 'a list of strings')}")
+                kinds = {"list[str]": "a list of strings", "dict[str, int]": "a table of path = bytes"}
+                raise SetupError(f"contract key `{key}` must be {kinds.get(want, want)}")
         if not str(data.get("task", "")).strip():
             raise SetupError("contract needs a non-empty `task`")
         if not data.get("allow"):
@@ -520,6 +524,12 @@ def evaluate_tree(root: Path, lock: dict, c: Contract, tree: str) -> tuple[list[
         removed, added = line_changes(root, base, tree, p)
         stats["added"] += len(added)
         stats["deleted"] += len(removed)
+        limit = next((n for g, n in c.max_bytes.items() if matches(p, [g])), None)
+        if limit is not None and ch.status != "D":
+            size = int(git("cat-file", "-s", f"{tree}:{p}", cwd=root))
+            old = int(git("cat-file", "-s", f"{base}:{p}", cwd=root)) if ch.status != "A" else 0
+            if size > limit and size > old:  # shrinking a file that is already too big is fine
+                found.append(f"{p}: {size} bytes, the limit is {limit}" + (f" (was {old})" if old else ""))
         if not is_test:
             deleted_code += len(removed)
         if c.allow_test_weakening:
@@ -562,6 +572,7 @@ class Result:
     idx_tree: str
     head_tree: str
     blockers: list[str]
+    evidence: list[str] = field(default_factory=list)  # test runs the firewall did itself
 
 
 def evaluate(root: Path, lock: dict, c: Contract) -> Result:
@@ -580,9 +591,11 @@ def evaluate(root: Path, lock: dict, c: Contract) -> Result:
         f, s = evaluate_tree(root, lock, c, tree)
         found += [x for x in f if x not in found]
         stats = stats or s
+    evidence: list[str] = []
     if c.test_command and not [f for f in found if not f.startswith("tests ")]:
-        found += run_test_checks(root, lock, c, snap.tree)
-    return Result(found, stats, snap.tree, idx, head_tree, snap.blockers)
+        f, evidence = run_test_checks(root, lock, c, snap.tree)
+        found += f
+    return Result(found, stats, snap.tree, idx, head_tree, snap.blockers, evidence)
 
 
 # ---- the firewall runs the tests itself
@@ -616,20 +629,22 @@ def changed_tests(root: Path, base: str, tree: str, c: Contract) -> list[str]:
             if ch.status != "D" and matches(ch.path, c.test_globs)]
 
 
-def run_test_checks(root: Path, lock: dict, c: Contract, tree: str) -> list[str]:
-    """Run the contract's test command on the agent's files, and on the old code with only the new tests."""
+def run_test_checks(root: Path, lock: dict, c: Contract, tree: str) -> tuple[list[str], list[str]]:
+    """Run the contract's test command on the agent's files, and on the old code with only the new tests.
+    Returns the findings and one evidence line per run, for a reviewer to read instead of the author's word."""
     found: list[str] = []
     tests = changed_tests(root, lock["base"], tree, c)
     cmd = c.test_command.replace("{tests}", " ".join(shlex.quote(t) for t in tests) or ".")
     code, out, secs = _run(cmd, root, c.test_timeout)
     _receipt(root, tree, "after", cmd, code, out, secs)
+    evidence = [f"`{cmd}` on this change: exit {code} in {secs}s"]
     if code != 0:
         found.append(f"tests fail on the agent's work (exit {code}, run by scope-firewall): {_tail(out)}")
     if not c.require_failing_test:
-        return found
+        return found, evidence
     if not tests:
         found.append("tests: no new or changed test, so nothing proves the fix")
-        return found
+        return found, evidence
     tmp = Path(tempfile.mkdtemp(prefix="scope-firewall-before-"))
     try:
         git("worktree", "add", "--detach", "--quiet", str(tmp / "old"), lock["base"], cwd=root)
@@ -640,6 +655,8 @@ def run_test_checks(root: Path, lock: dict, c: Contract, tree: str) -> list[str]
             (tmp / "old" / t).write_bytes(blob)
         code_b, out_b, secs_b = _run(cmd, tmp / "old", c.test_timeout)
         _receipt(root, tree, "before", cmd, code_b, out_b, secs_b)
+        evidence.append(f"the new tests on the base code ({lock['base'][:12]}): exit {code_b} in {secs_b}s, so they "
+                        + ("fail without this change" if code_b else "pass without it and prove nothing"))
         if code_b == 0:
             found.append("tests: the new tests also pass on the old code, so they don't prove the fix: "
                          + ", ".join(tests))
@@ -647,7 +664,7 @@ def run_test_checks(root: Path, lock: dict, c: Contract, tree: str) -> list[str]
         subprocess.run(["git", "worktree", "remove", "--force", str(tmp / "old")], cwd=root, capture_output=True)
         subprocess.run(["git", "worktree", "prune"], cwd=root, capture_output=True)
         shutil.rmtree(tmp, ignore_errors=True)
-    return found
+    return found, evidence
 
 
 def revert(root: Path, base: str, r: Result) -> list[str]:
@@ -738,6 +755,7 @@ def review_packet(lock: dict, c: Contract, r: Result, root: Path) -> str:
         "",
         f"## Firewall result: {verdict}",
         "", *([f"- {f}" for f in r.found] or ["- no rule broken"]), "",
+        *(["## Tests run by the firewall, not the author", "", *[f"- {e}" for e in r.evidence], ""] if r.evidence else []),
         f"## Change: {r.stats.get('files', 0)} files, +{r.stats.get('added', 0)} -{r.stats.get('deleted', 0)} lines",
         "", "```", diffstat, "```", "",
         f"Full diff: `git diff {lock['base'][:12]} {r.wt_tree[:12]}`",
@@ -919,7 +937,7 @@ max_deleted_lines = 2000
 """
 
 
-def run_ci(root: Path, base_ref: str, policy_path: str) -> tuple[list[str], dict, str]:
+def run_ci(root: Path, base_ref: str, policy_path: str) -> tuple[list[str], dict, str, list[str]]:
     base = git("merge-base", base_ref, "HEAD", cwd=root).strip()
     try:
         text = git("show", f"{base}:{policy_path}", cwd=root)
@@ -929,8 +947,13 @@ def run_ci(root: Path, base_ref: str, policy_path: str) -> tuple[list[str], dict
     c = Contract.load(text)
     lock = {"base": base, "contract": text, "contract_path": policy_path}
     # The final diff only: earlier commits of a branch that merged the base back in would look like reverts.
-    found, stats = evaluate_tree(root, lock, c, git("rev-parse", "HEAD^{tree}", cwd=root).strip())
-    return found, stats, source
+    tree = git("rev-parse", "HEAD^{tree}", cwd=root).strip()
+    found, stats = evaluate_tree(root, lock, c, tree)
+    evidence: list[str] = []
+    if c.test_command and not found:  # the command comes from the base branch, so the PR cannot swap it
+        f, evidence = run_test_checks(root, lock, c, tree)
+        found += f
+    return found, stats, source, evidence
 
 
 # ---- drills: plant known mistakes, count what the reviewer misses
@@ -1578,10 +1601,14 @@ def main(argv: list[str] | None = None) -> int:
                   f"seed {seed}; log {log}")
             return 1 if any(r["firewall"] is False for r in fw_n) else 0
         if a.cmd == "ci":
-            found, stats, source = run_ci(root, a.base, a.policy)
+            found, stats, source, evidence = run_ci(root, a.base, a.policy)
             lines = [f"### scope-firewall: {'rejected' if found else 'passed'}", "", f"Policy: {source}", ""]
             lines += [f"- {x}" for x in found] or [f"No rule broken ({stats.get('files', 0)} files, "
                                                     f"+{stats.get('added', 0)} -{stats.get('deleted', 0)})."]
+            if evidence:
+                head = git("rev-parse", "HEAD", cwd=root).strip()[:12]
+                lines += ["", f"Tests run by scope-firewall on {head}, not reported by the author:", ""]
+                lines += [f"- {e}" for e in evidence]
             report = "\n".join(lines) + "\n"
             print(report)
             summary = os.environ.get("GITHUB_STEP_SUMMARY")
